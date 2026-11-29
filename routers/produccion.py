@@ -19,11 +19,15 @@ Endpoints (prefijo /api/v1/produccion):
   GET  /registro/resumen           desempeño real acumulado del modelo en producción
   GET  /registro/picks             últimos picks registrados
   POST /registro/resolver          fuerza la búsqueda de resultados de picks pendientes
+
+Registro en dos bloques: MH-1.0 (10 ligas europeas, validado) y BASE-1.0 (Champions, Brasil
+y Libertadores con el motor básico de solo goles, "sin validar"; sin cuotas, solo acierto).
 """
 import asyncio
 import csv
 import io
 import math
+import os
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
@@ -52,6 +56,12 @@ MIN_PREVIOS = 5
 MIN_LIGA = 100
 TEMPORADAS_DESCARGA = 3
 LIGAS_MH = sorted(set(DIVS.values()))
+
+# Competiciones que siguen con el motor BÁSICO (solo goles, "sin validar" en el informe).
+# Los nombres coinciden con los que guarda la BD (data_fetcher.LIGAS_MAP).
+VERSION_BASE = "BASE-1.0"
+COMPS_BASE = {"CL": "Champions League", "BSA": "Brasileirao Serie A", "CLI": "Copa Libertadores"}
+FD_URL = "https://api.football-data.org/v4"
 
 CACHE = {"estado": "sin datos", "actualizado": None, "items": [], "error": None,
          "avisos": [], "partidos_historicos": 0, "version": VERSION}
@@ -411,11 +421,106 @@ def _resolver(db, partidos):
     return n
 
 
+# ─── Registro del motor básico (Champions, Brasil, Libertadores) ──
+async def _resultados_base(dias=12):
+    """Resultados recientes de las competiciones del motor básico (football-data.org)."""
+    token = os.getenv("FOOTBALL_DATA_TOKEN", "")
+    if not token:
+        return [], ["Motor básico: FOOTBALL_DATA_TOKEN no configurado"]
+    hoy = datetime.now(timezone.utc).date()
+    params = {"status": "FINISHED", "dateFrom": (hoy - timedelta(days=dias)).isoformat(),
+              "dateTo": hoy.isoformat()}
+    out, avisos = [], []
+    async with httpx.AsyncClient(timeout=30) as c:
+        for cod, nombre in COMPS_BASE.items():
+            try:
+                r = await c.get(f"{FD_URL}/competitions/{cod}/matches", params=params,
+                                headers={"X-Auth-Token": token})
+            except Exception as e:
+                avisos.append(f"{nombre}: {e}")
+                continue
+            if r.status_code != 200:
+                avisos.append(f"{nombre}: HTTP {r.status_code} (no disponible en el plan gratuito)"
+                              if r.status_code in (400, 403) else f"{nombre}: HTTP {r.status_code}")
+            else:
+                for m in r.json().get("matches", []):
+                    ft = m.get("score", {}).get("fullTime", {})
+                    if ft.get("home") is None or ft.get("away") is None:
+                        continue
+                    try:
+                        f = datetime.fromisoformat(m["utcDate"].replace("Z", "+00:00")).replace(tzinfo=None)
+                    except Exception:
+                        continue
+                    out.append({"liga": nombre, "L": m["homeTeam"]["name"], "V": m["awayTeam"]["name"],
+                                "fecha": f, "gl": ft["home"], "gv": ft["away"]})
+            await asyncio.sleep(7)   # límite de 10 peticiones por minuto
+    return out, avisos
+
+
+def filas_base_desde_informe(analisis, ahora):
+    """Convierte el análisis del informe en filas de registro (solo competiciones del motor básico
+    y solo partidos que aún no empezaron). Función pura: se prueba sin base de datos."""
+    nombres = set(COMPS_BASE.values())
+    filas = []
+    for a in analisis:
+        if a.get("liga") not in nombres or not a.get("equipos"):
+            continue
+        fecha = datetime.fromisoformat(a["fecha"])
+        if fecha.tzinfo is None:
+            fecha = fecha.replace(tzinfo=timezone.utc)
+        if fecha <= ahora:
+            continue
+        L, V = a["equipos"]["local"], a["equipos"]["visitante"]
+        g = a.get("goles")
+        filas.append(dict(
+            clave=f'{a["liga"]}|{fecha.date()}|{L}|{V}', version_modelo=VERSION_BASE, liga=a["liga"],
+            fecha_partido=fecha, local=L, visita=V,
+            p_local=a["1x2"]["local"] / 100, p_empate=a["1x2"]["empate"] / 100,
+            p_visita=a["1x2"]["visitante"] / 100,
+            p_mas15=(g["opciones"]["Más de 1.5 goles"] / 100) if g else None,
+            p_mas25=(g["opciones"]["Más de 2.5 goles"] / 100) if g else None,
+            pick_dc=a["apuesta_segura"], prob_dc=a["probabilidad"],
+            pick_goles=g["apuesta_segura"] if g else None, prob_goles=g["probabilidad"] if g else None,
+            cuota_local=None, cuota_empate=None, cuota_visita=None, cuota_fuente=None, resuelto=False))
+    return filas
+
+
+def _registrar_basico(resultados):
+    """Guarda los picks nuevos del motor básico (una sola vez, antes del partido) y resuelve pendientes."""
+    from routers.informe import analizar_partidos
+    db = SessionLocal()
+    nuevos = 0
+    try:
+        for f in filas_base_desde_informe(analizar_partidos(db, 7), datetime.now(timezone.utc)):
+            if db.query(RegistroPick).filter(RegistroPick.clave == f["clave"]).first():
+                continue
+            db.add(RegistroPick(**f))
+            nuevos += 1
+        db.commit()
+        resueltos = _resolver(db, resultados)
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+    return nuevos, resueltos
+
+
 async def refrescar():
     async with _LOCK:
         CACHE["estado"] = "actualizando"
+        avisos_base, reg_base = [], {}
+        try:   # motor básico: independiente de MatchHistory (si uno falla, el otro sigue)
+            res_base, av = await _resultados_base()
+            avisos_base += av
+            nb, rb = await asyncio.to_thread(_registrar_basico, res_base)
+            reg_base = {"picks_nuevos_registrados": nb, "picks_resueltos_ahora": rb}
+        except Exception as e:
+            avisos_base.append(f"Registro motor básico: {e}")
+        CACHE["registro_basico"] = reg_base
         try:
             partidos, fixtures, avisos = await _descargar()
+            avisos = avisos + avisos_base
             if not partidos:
                 raise RuntimeError("No se descargó historial. " + "; ".join(avisos[:3]))
             estado = await asyncio.to_thread(construir_estado, partidos)
@@ -437,7 +542,7 @@ async def refrescar():
                          items=items, error=None, avisos=avisos, partidos_historicos=len(partidos),
                          partidos_proximos_leidos=len(fixtures), registro=reg)
         except Exception as e:
-            CACHE.update(estado="error", error=str(e))
+            CACHE.update(estado="error", error=str(e), avisos=avisos_base)
 
 
 async def bucle_actualizacion():
@@ -477,20 +582,25 @@ async def actualizar(background: BackgroundTasks):
 def _fila(r):
     return {c: getattr(r, c) for c in (
         "clave", "liga", "fecha_partido", "local", "visita", "p_local", "p_empate", "p_visita",
-        "pick_dc", "prob_dc", "pick_goles", "prob_goles", "cuota_local", "cuota_empate", "cuota_visita",
+        "version_modelo", "pick_dc", "prob_dc", "pick_goles", "prob_goles", "cuota_local", "cuota_empate", "cuota_visita",
         "resuelto", "goles_local", "goles_visita")}
 
 
 @router.get("/registro/resumen")
 def registro_resumen(db: Session = Depends(get_db)):
-    filas = []
+    filas, filas_base = [], []
     for r in db.query(RegistroPick).all():
         d = _fila(r)
         if d["fecha_partido"] and d["fecha_partido"].tzinfo is None:
             d["fecha_partido"] = d["fecha_partido"].replace(tzinfo=timezone.utc)
-        filas.append(d)
+        (filas_base if r.version_modelo == VERSION_BASE else filas).append(d)
     out = resumen_registro(filas)
     out["version_modelo"] = VERSION
+    base = resumen_registro(filas_base)
+    base["version_modelo"] = VERSION_BASE
+    base["etiqueta"] = "sin validar"
+    base["competiciones"] = sorted({f["liga"] for f in filas_base})
+    out["motor_basico"] = base
     return out
 
 
