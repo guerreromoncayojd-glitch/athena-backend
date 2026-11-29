@@ -18,6 +18,10 @@ Para goles (más de 1.5 y 2.5):
 Endpoints:
   POST /api/v1/validacion/ejecutar?temporadas=3   (corre en segundo plano)
   GET  /api/v1/validacion/resultado
+
+Validación del MOTOR BÁSICO (el que usa el informe para Champions y Brasil):
+  POST /api/v1/validacion/ejecutar_extra?temporadas=3   (corre en segundo plano)
+  GET  /api/v1/validacion/resultado_extra
 """
 import os
 import math
@@ -348,3 +352,201 @@ async def ejecutar(background: BackgroundTasks, temporadas: int = Query(3, ge=1,
 @router.get("/resultado")
 async def resultado():
     return ESTADO
+
+
+
+# ═════════════════════════════════════════════════════════════
+#  Validación del motor básico en Champions League y Brasileirao
+# ═════════════════════════════════════════════════════════════
+# Replica EXACTAMENTE el cálculo del informe (routers/informe.py: Poisson 1X2 y goles
+# con encogimiento 50/50), alimentado como en producción: los últimos 8 partidos reales
+# de cada equipo (en cualquier competición). Para la Champions, los partidos de las 5
+# grandes ligas alimentan el historial pero solo se miden los partidos de Champions.
+# Limitación: football-data.org (plan gratuito) no trae cuotas, así que aquí NO se puede
+# comparar con el mercado; solo se mide si las probabilidades son honestas.
+EXTRA = {
+    "CL": {"nombre": "Champions League", "historial": ["PD", "PL", "BL1", "SA", "FL1"], "anual": False},
+    "BSA": {"nombre": "Brasileirao Serie A", "historial": [], "anual": True},
+}
+ESTADO_EXTRA = {"estado": "sin ejecutar", "avance": "", "resultado": None, "error": None}
+
+
+def _temporadas_anuales(n):
+    return [datetime.now().year - i for i in range(n)]
+
+
+def _acierto_dc(pick, real):
+    return {"1X": real in (0, 1), "X2": real in (1, 2), "12": real in (0, 2)}[pick]
+
+
+def _acierto_goles(pick, tot):
+    if pick.startswith("Más de 1.5"): return tot > 1.5
+    if pick.startswith("Más de 2.5"): return tot > 2.5
+    if pick.startswith("Menos de 2.5"): return tot < 2.5
+    if pick.startswith("Menos de 3.5"): return tot < 3.5
+    return None
+
+
+def _umbrales(pares):
+    """Acierto real de los picks que superan cada probabilidad mínima, con su error estándar."""
+    out = []
+    for thr in (70, 75, 80, 85):
+        g = [a for p, a in pares if p >= thr]
+        if g:
+            fr = sum(g) / len(g)
+            out.append({"prob_minima_%": thr, "picks": len(g),
+                        "acierto_real_%": round(fr * 100, 1),
+                        "error_estandar_%": round(math.sqrt(fr * (1 - fr) / len(g)) * 100, 1)})
+    return out
+
+
+def backtest_basico(partidos: list, objetivos: set) -> dict:
+    """partidos: [{fecha, local, visita, gl, gv, comp}] de todas las competiciones que alimentan
+    el historial. Solo se miden los partidos cuya competición está en `objetivos`."""
+    from routers.informe import _lambdas, _poisson_1x2, _goles
+
+    hist = Historial()
+    comp = defaultdict(lambda: {"n": 0, "cuenta": [0, 0, 0], "g15": 0, "g25": 0, "goles": 0})
+    out = {c: {"poi": Metricas(), "base": Metricas(), "cal_dc": [], "cal_goles": [],
+               "g": {k: {"basico": Metricas(), "base": Metricas()} for k in ("mas15", "mas25")}}
+           for c in objetivos}
+
+    for p in sorted(partidos, key=lambda x: x["fecha"]):
+        c, L, V, gl, gv = p["comp"], p["local"], p["visita"], p["gl"], p["gv"]
+        real = 0 if gl > gv else (1 if gl == gv else 2)
+        tot = gl + gv
+        st = comp[c]
+
+        if c in objetivos and hist.n(L) >= MIN_PREVIOS and hist.n(V) >= MIN_PREVIOS and st["n"] >= 30:
+            o = out[c]
+            eqL, eqV = hist.como_equipo(L), hist.como_equipo(V)
+            lam_l, lam_v = _lambdas(eqL, eqV)
+            p1, px, p2 = _poisson_1x2(lam_l, lam_v)
+            o["poi"].add_1x2((p1, px, p2), real)
+            t = max(sum(st["cuenta"]), 1)
+            o["base"].add_1x2([x / t * 100 for x in st["cuenta"]], real)
+
+            ops = {"1X": p1 + px, "X2": px + p2, "12": p1 + p2}
+            mejor = max(ops, key=ops.get)
+            o["cal_dc"].append((round(min(ops[mejor], 99.0), 1), 1 if _acierto_dc(mejor, real) else 0))
+
+            gd = _goles(eqL, eqV, st["goles"] / max(st["n"], 1))
+            if gd:
+                for clave, nom, hecho, g_ in (("mas15", "Más de 1.5 goles", tot > 1.5, st["g15"]),
+                                              ("mas25", "Más de 2.5 goles", tot > 2.5, st["g25"])):
+                    rb = 1 if hecho else 0
+                    o["g"][clave]["basico"].add_bin(gd["opciones"][nom], rb)
+                    o["g"][clave]["base"].add_bin(g_ / max(st["n"], 1) * 100, rb)
+                ok = _acierto_goles(gd["apuesta_segura"], tot)
+                if ok is not None:
+                    o["cal_goles"].append((gd["probabilidad"], 1 if ok else 0))
+
+        # el resultado real entra al historial DESPUÉS de predecir
+        hist.agregar(L, gl, gv, True)
+        hist.agregar(V, gv, gl, False)
+        st["n"] += 1
+        st["cuenta"][real] += 1
+        st["goles"] += tot
+        st["g15"] += 1 if tot > 1.5 else 0
+        st["g25"] += 1 if tot > 2.5 else 0
+
+    res = {}
+    for c, o in out.items():
+        n = o["poi"].n
+        r = {"partidos_evaluados": n}
+        if n == 0:
+            r["lectura"] = "No hubo partidos evaluables (historial insuficiente)."
+            res[c] = r
+            continue
+        r["1x2"] = {"motor_basico": o["poi"].resumen(), "tasas_base": o["base"].resumen()}
+        r["goles_mas_1_5"] = {k: v.resumen(False) for k, v in o["g"]["mas15"].items()}
+        r["goles_mas_2_5"] = {k: v.resumen(False) for k, v in o["g"]["mas25"].items()}
+        r["doble_oportunidad_pick_seguro"] = {
+            "acierto_global_%": round(sum(a for _, a in o["cal_dc"]) / len(o["cal_dc"]) * 100, 1),
+            "por_rango": _calibracion(o["cal_dc"]), "por_umbral": _umbrales(o["cal_dc"])}
+        r["goles_pick_seguro"] = {
+            "acierto_global_%": round(sum(a for _, a in o["cal_goles"]) / max(len(o["cal_goles"]), 1) * 100, 1),
+            "por_rango": _calibracion(o["cal_goles"]), "por_umbral": _umbrales(o["cal_goles"])}
+        mejora = o["base"].brier / n - o["poi"].brier / n
+        r["lectura"] = (
+            ("El motor básico supera a las tasas base en 1X2 (Brier %.4f contra %.4f). " if mejora > 0
+             else "El motor básico NO supera a las tasas base en 1X2 (Brier %.4f contra %.4f). ")
+            % (o["poi"].brier / n, o["base"].brier / n)
+            + ("Muestra pequeña (menos de 300): tómalo como orientación, no como conclusión. " if n < 300 else "")
+            + "Compara 'predicho' con 'acierto real' por rango: si el predicho es mayor, el motor está inflado."
+        )
+        res[c] = r
+    return res
+
+
+async def _bajar_competicion(client, cod, temp, avisos):
+    """Descarga los partidos terminados de una competición/temporada (límite 10 peticiones/min)."""
+    for intento in range(2):
+        r = await client.get(f"{BASE_URL}/competitions/{cod}/matches",
+                             headers={"X-Auth-Token": FOOTBALL_DATA_TOKEN},
+                             params={"season": temp, "status": "FINISHED"})
+        if r.status_code == 429 and intento == 0:
+            await asyncio.sleep(40)
+            continue
+        break
+    await asyncio.sleep(7)
+    if r.status_code != 200:
+        avisos.append(f"{cod} {temp}: HTTP {r.status_code}")
+        return []
+    lista = []
+    for m in r.json().get("matches", []):
+        ft = m.get("score", {}).get("fullTime", {})
+        if ft.get("home") is None or ft.get("away") is None:
+            continue
+        lista.append({"fecha": m.get("utcDate", ""), "local": m["homeTeam"]["name"],
+                      "visita": m["awayTeam"]["name"], "gl": ft["home"], "gv": ft["away"], "comp": cod})
+    return lista
+
+
+async def _ejecutar_extra(temporadas: int):
+    ESTADO_EXTRA.update(estado="corriendo", avance="iniciando", resultado=None, error=None)
+    if not FOOTBALL_DATA_TOKEN:
+        ESTADO_EXTRA.update(estado="error", error="FOOTBALL_DATA_TOKEN no configurado")
+        return
+    avisos, resultado, descargados = [], {}, {}
+    try:
+        async with httpx.AsyncClient(timeout=40) as client:
+            for cod, cfg in EXTRA.items():
+                partidos = []
+                temps = _temporadas_anuales(temporadas) if cfg["anual"] else _temporadas(temporadas)
+                for fuente in [cod] + cfg["historial"]:
+                    for t in temps:
+                        ESTADO_EXTRA["avance"] = f"descargando {fuente} {t}"
+                        lista = await _bajar_competicion(client, fuente, t, avisos)
+                        if fuente == cod:
+                            descargados[cod] = descargados.get(cod, 0) + len(lista)
+                        partidos += lista
+                ESTADO_EXTRA["avance"] = f"calculando {cfg['nombre']}"
+                resultado[cfg["nombre"]] = backtest_basico(partidos, {cod})[cod]
+                resultado[cfg["nombre"]]["partidos_descargados"] = descargados.get(cod, 0)
+        ESTADO_EXTRA.update(estado="terminado", avance="listo", resultado={
+            "motor_validado": "BÁSICO (solo goles, el mismo del informe para estas competiciones)",
+            "competiciones": resultado,
+            "avisos": avisos,
+            "limitaciones": [
+                "football-data.org (plan gratuito) no trae cuotas: no se compara con el mercado.",
+                "La Copa Libertadores no está en el plan gratuito: sin validar.",
+                "El historial de cada equipo incluye sus partidos de las 5 grandes ligas (Champions) "
+                "pero no de copas nacionales ni de otras ligas, así que algunos equipos tienen menos datos.",
+                "Con muestras pequeñas el acierto es muy ruidoso: mira el error estándar."]})
+    except Exception as e:
+        ESTADO_EXTRA.update(estado="error", error=str(e))
+
+
+@router.post("/ejecutar_extra")
+async def ejecutar_extra(background: BackgroundTasks, temporadas: int = Query(3, ge=1, le=4)):
+    if ESTADO_EXTRA["estado"] == "corriendo":
+        return {"mensaje": "Ya hay una validación en curso", "avance": ESTADO_EXTRA["avance"]}
+    background.add_task(_ejecutar_extra, temporadas)
+    return {"mensaje": "Validación de Champions y Brasil iniciada (tarda ~3-4 min por el límite de la API). "
+                       "Consulta GET /api/v1/validacion/resultado_extra"}
+
+
+@router.get("/resultado_extra")
+async def resultado_extra():
+    return ESTADO_EXTRA
