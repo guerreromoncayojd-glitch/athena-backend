@@ -2,7 +2,9 @@
 Informe de jornada — Athena recomienda la apuesta MÁS SEGURA por partido
 (Doble Oportunidad: 1X, X2 o 12) y arma el ranking de los mejores picks.
 
-Todo sale de las probabilidades del IAI; no inventa datos. Si un equipo
+Motor básico (solo goles, Poisson). Los partidos de este informe se marcan "sin validar":
+las 10 ligas europeas con datos de MatchHistory se validan aparte (routers/produccion.py).
+No inventa datos. Si un equipo
 tiene pocos partidos reales cargados, el pick se marca con advertencia.
 """
 import math
@@ -14,6 +16,8 @@ from database.connection import get_db
 from database.models import Partido, Equipo, Liga
 
 router = APIRouter()
+
+MODELO_BASICO = "BASE-1.0"   # motor simple de solo goles: SIN validación propia en estas competiciones
 
 
 def _promedios_liga(db: Session, liga_id):
@@ -111,13 +115,9 @@ def _nivel(prob: float, riesgos: list) -> str:
     return "RIESGOSO"
 
 
-@router.get("/jornada")
-async def informe_jornada(
-    dias: int = Query(3, ge=1, le=14, description="Días hacia adelante"),
-    max_picks: int = Query(8, ge=1, le=15, description="Cuántos picks incluir en la combinada sugerida"),
-    prob_minima: float = Query(70.0, description="Descarta partidos por debajo de esta probabilidad"),
-    db: Session = Depends(get_db),
-):
+def analizar_partidos(db: Session, dias: int) -> list:
+    """Análisis del motor básico (solo goles) de los partidos próximos guardados en la BD.
+    Lo usan el informe y el registro en vivo de las competiciones sin validar."""
     ahora = datetime.now(timezone.utc)
     limite = ahora + timedelta(days=dias)
     partidos = (
@@ -174,8 +174,24 @@ async def informe_jornada(
             "nivel": _nivel(prob, riesgos),
             "riesgos": riesgos,
             "confianza_modelo": round(max(p_loc, p_emp, p_vis), 1),
+            "fuente": "football-data.org (solo goles)",
+            "modelo": MODELO_BASICO,
+            "validado": False,
+            "etiqueta": "sin validar",
+            "equipos": {"local": local.nombre, "visitante": visita.nombre},
         })
 
+    return analisis
+
+
+@router.get("/jornada")
+async def informe_jornada(
+    dias: int = Query(3, ge=1, le=14, description="Días hacia adelante"),
+    max_picks: int = Query(8, ge=1, le=15, description="Cuántos picks incluir en la combinada sugerida"),
+    prob_minima: float = Query(70.0, description="Descarta partidos por debajo de esta probabilidad"),
+    db: Session = Depends(get_db),
+):
+    analisis = analizar_partidos(db, dias)
     analisis.sort(key=lambda a: (len(a["riesgos"]), -a["probabilidad"]))
     aptos = [a for a in analisis if a["probabilidad"] >= prob_minima]
     aptos.sort(key=lambda a: -a["probabilidad"] + 8 * len(a["riesgos"]))
