@@ -184,6 +184,25 @@ def analizar_partidos(db: Session, dias: int) -> list:
     return analisis
 
 
+def _con_modelo_validado(analisis: list, dias: int) -> list:
+    """Para las ligas cubiertas por MatchHistory usa los ítems del modelo MH-1.0 (routers/produccion.py)
+    en lugar del motor básico. El motor básico queda solo para el resto de competiciones.
+    Si el modelo MH aún no tiene datos, se conservan los básicos (marcados 'sin validar')."""
+    try:
+        from routers import produccion
+    except Exception:
+        return analisis
+    items = produccion.CACHE.get("items") or []
+    if not items:
+        return analisis
+    ahora = datetime.now(timezone.utc)
+    limite = ahora + timedelta(days=dias)
+    ligas = set(produccion.LIGAS_MH)
+    nuevos = [i for i in items if ahora <= datetime.fromisoformat(i["fecha"]) <= limite]
+    resto = [a for a in analisis if a["liga"] not in ligas]
+    return resto + nuevos
+
+
 @router.get("/jornada")
 async def informe_jornada(
     dias: int = Query(3, ge=1, le=14, description="Días hacia adelante"),
@@ -191,7 +210,7 @@ async def informe_jornada(
     prob_minima: float = Query(70.0, description="Descarta partidos por debajo de esta probabilidad"),
     db: Session = Depends(get_db),
 ):
-    analisis = analizar_partidos(db, dias)
+    analisis = _con_modelo_validado(analizar_partidos(db, dias), dias)
     analisis.sort(key=lambda a: (len(a["riesgos"]), -a["probabilidad"]))
     aptos = [a for a in analisis if a["probabilidad"] >= prob_minima]
     aptos.sort(key=lambda a: -a["probabilidad"] + 8 * len(a["riesgos"]))
