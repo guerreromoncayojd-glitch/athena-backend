@@ -16,6 +16,8 @@ históricas (apertura y cierre). Con ella se hace:
 Endpoints:
   POST /api/v1/validacion2/ejecutar?temporadas=5
   GET  /api/v1/validacion2/resultado
+  POST /api/v1/validacion2/ejecutar_nuevas?temporadas=5   (prueba de T1, P1, N1, B1 con la config fija)
+  GET  /api/v1/validacion2/resultado_nuevas
 """
 import asyncio
 import csv
@@ -34,6 +36,15 @@ DIVS = {"E0": "Premier League", "SP1": "La Liga", "D1": "Bundesliga",
         "I1": "Serie A", "F1": "Ligue 1",
         "E1": "Championship", "SP2": "Segunda España", "D2": "2. Bundesliga",
         "I2": "Serie B", "F2": "Ligue 2"}
+# Ligas candidatas a entrar al modelo de producción. NO forman parte del ajuste ni del backtest principal:
+# se miden aparte con la configuración YA fijada (así es una prueba fuera de muestra, sin sobreajuste).
+DIVS_NUEVAS = {"T1": "Super Lig", "P1": "Primeira Liga", "N1": "Eredivisie", "B1": "Jupiler Pro League"}
+# Configuración de producción (routers/produccion.py las importa de aquí: una sola fuente de verdad)
+PROD_CFG_1X2 = (30, 12, 0.3, 0.3, 0, -0.1)     # ventana, vida media, peso córners, peso tiros, k, rho
+PROD_GAMMA = 1.05
+PROD_CFG_GOLES = (30, 0, 0.3, 0.3, 10, 0.0)
+PROD_PLATT15 = (0.143, 0.9)
+PROD_PLATT25 = (0.029, 0.8)
 SEGUNDAS = {"Championship", "Segunda España", "2. Bundesliga", "Serie B", "Ligue 2"}
 
 
@@ -699,3 +710,148 @@ async def ejecutar(background: BackgroundTasks, temporadas: int = Query(5, ge=2,
 @router.get("/resultado")
 async def resultado():
     return ESTADO
+
+
+
+# ═════════════════════════════════════════════════════════════
+#  Prueba de ligas nuevas (T1, P1, N1, B1) con la configuración FIJA de producción
+# ═════════════════════════════════════════════════════════════
+ESTADO_NUEVAS = {"estado": "sin ejecutar", "avance": "", "resultado": None, "error": None}
+COLUMNAS_CLAVE = ["HS", "AS", "HST", "AST", "HC", "AC", "PSCH", "AvgCH", "B365CH", "B365H", "PSH", "AvgH",
+                  "P>2.5", "Avg>2.5", "B365>2.5", "BbAv>2.5"]
+
+
+def _umb(pares):
+    out = []
+    for thr in (70, 75, 80):
+        g = [a for p, a in pares if p >= thr]
+        if g:
+            fr = sum(g) / len(g)
+            out.append({"prob_minima_%": thr, "picks": len(g), "acierto_real_%": round(fr * 100, 1),
+                        "error_estandar_%": round(math.sqrt(fr * (1 - fr) / len(g)) * 100, 1)})
+    return out
+
+
+def evaluar_nuevas(partidos):
+    """Mide el modelo de producción (sin reajustar nada) en cada liga nueva, contra tasas base y mercado."""
+    W, hl, wc, ws, k, rho = PROD_CFG_1X2
+    feats = construir(partidos, [(PROD_CFG_1X2[0], PROD_CFG_1X2[1]), (PROD_CFG_GOLES[0], PROD_CFG_GOLES[1])])
+    acc = defaultdict(lambda: defaultdict(list))
+    for f in feats:
+        liga, p, real, tot = f["p"]["liga"], f["p"], f["real"], f["tot"]
+        a = acc[liga]
+        ll, lv = lambdas(f, *PROD_CFG_1X2[:5])
+        q = estirar(predecir(ll, lv, rho)[:3], PROD_GAMMA)
+        ll0, lv0 = lambdas(f, W, hl, 0, 0, k)                       # variante solo goles
+        q0 = estirar(predecir(ll0, lv0, rho)[:3], PROD_GAMMA)
+        a["b_mod"].append(brier3(q, real)); a["b_goles"].append(brier3(q0, real))
+        a["b_base"].append(brier3(f["base"], real))
+        a["tiene_c"].append(1 if p["cl"] is not None else 0)
+        a["tiene_s"].append(1 if p["sl"] is not None else 0)
+        a["tiene_ce"].append(1 if p["odds_ce"] else 0)
+        if p["odds_ce"]:
+            pm = sin_margen(p["odds_ce"])
+            a["m_mod"].append(brier3(q, real)); a["m_mkt"].append(brier3(pm, real))
+        ops = {"1X": q[0] + q[1], "X2": q[1] + q[2], "12": q[0] + q[2]}
+        mejor = max(ops, key=ops.get)
+        ok = {"1X": real in (0, 1), "X2": real in (1, 2), "12": real in (0, 2)}[mejor]
+        a["dc"].append((round(min(ops[mejor], 0.99) * 100, 1), 1 if ok else 0))
+        l2, v2 = lambdas(f, *PROD_CFG_GOLES[:5])
+        pg = predecir(l2, v2, PROD_CFG_GOLES[5])
+        o15, o25 = aplicar_platt(pg[3], *PROD_PLATT15), aplicar_platt(pg[4], *PROD_PLATT25)
+        y15, y25 = 1 if tot > 1.5 else 0, 1 if tot > 2.5 else 0
+        a["g15_mod"].append((o15 - y15) ** 2); a["g15_base"].append((f["base_o15"] - y15) ** 2)
+        a["g25_mod"].append((o25 - y25) ** 2); a["g25_base"].append((f["base_o25"] - y25) ** 2)
+        if p["odds_ou"]:
+            pm25 = sin_margen(p["odds_ou"])[0]
+            a["g25_mod_m"].append((o25 - y25) ** 2); a["g25_mkt"].append((pm25 - y25) ** 2)
+
+    def m(v):
+        return round(sum(v) / len(v), 4) if v else None
+
+    res = {}
+    for liga, a in acc.items():
+        n = len(a["b_mod"])
+        pred = sum(p for p, _ in a["dc"]) / n
+        real = sum(x for _, x in a["dc"]) / n * 100
+        ee = math.sqrt((real / 100) * (1 - real / 100) / n) * 100
+        b_mod, b_base, b_mkt, b_mod_m = m(a["b_mod"]), m(a["b_base"]), m(a["m_mkt"]), m(a["m_mod"])
+        brecha = round(b_mod_m - b_mkt, 4) if b_mkt is not None else None
+        crit = {
+            "muestra_>=300": n >= 300,
+            "supera_tasas_base_1x2": b_mod < b_base,
+            "brecha_vs_mercado_<=0.020": brecha is not None and brecha <= 0.020,
+            "acierto_dc_no_menor_al_predicho_en_mas_de_2_error_estandar": real >= pred - 2 * ee,
+            "tiene_corners_y_tiros_>=80%": (sum(a["tiene_c"]) / n >= 0.8 and sum(a["tiene_s"]) / n >= 0.8),
+        }
+        res[liga] = {
+            "partidos_evaluados": n,
+            "datos_disponibles_%": {"corners": round(sum(a["tiene_c"]) / n * 100, 1),
+                                    "tiros_a_puerta": round(sum(a["tiene_s"]) / n * 100, 1),
+                                    "cuotas_cierre_1x2": round(sum(a["tiene_ce"]) / n * 100, 1)},
+            "1x2_brier": {"modelo_produccion": b_mod, "modelo_solo_goles": m(a["b_goles"]), "tasas_base": b_base,
+                          "mercado": b_mkt, "modelo_en_partidos_con_cuotas": b_mod_m,
+                          "brecha_modelo_menos_mercado": brecha,
+                          "referencia_10_ligas_europeas": 0.0122},
+            "goles_brier": {"mas_1.5": {"modelo": m(a["g15_mod"]), "base": m(a["g15_base"])},
+                            "mas_2.5": {"modelo": m(a["g25_mod"]), "base": m(a["g25_base"]),
+                                        "modelo_en_partidos_con_cuotas": m(a["g25_mod_m"]),
+                                        "mercado": m(a["g25_mkt"])}},
+            "doble_oportunidad": {"predicho_medio_%": round(pred, 1), "acierto_real_%": round(real, 1),
+                                  "error_estandar_%": round(ee, 1), "por_umbral": _umb(a["dc"])},
+            "criterios": crit,
+            "veredicto": ("APTA para pasar a validada" if all(crit.values())
+                          else "EN OBSERVACIÓN: no cumple todos los criterios"),
+        }
+    return res
+
+
+async def _ejecutar_nuevas(n_temp: int):
+    ESTADO_NUEVAS.update(estado="corriendo", avance="iniciando", resultado=None, error=None)
+    partidos, avisos, columnas = [], [], {}
+    try:
+        async with httpx.AsyncClient(timeout=40, follow_redirects=True,
+                                     headers={"User-Agent": "Mozilla/5.0 Athena"}) as client:
+            for div, nombre in DIVS_NUEVAS.items():
+                for i, t in enumerate(_temporadas(n_temp)):
+                    ESTADO_NUEVAS["avance"] = f"descargando {nombre} {t}"
+                    try:
+                        r = await client.get(URL.format(temp=t, div=div))
+                        if r.status_code != 200:
+                            avisos.append(f"{nombre} {t}: HTTP {r.status_code}")
+                            continue
+                        txt = r.content.decode("utf-8-sig", errors="replace")
+                        if nombre not in columnas:
+                            cab = next(csv.reader(io.StringIO(txt)), [])
+                            columnas[nombre] = {"temporada": t, "columnas_clave_presentes":
+                                                [c for c in COLUMNAS_CLAVE if c in cab],
+                                                "columnas_clave_ausentes":
+                                                [c for c in COLUMNAS_CLAVE if c not in cab]}
+                        partidos += parsear(txt, nombre)
+                    except Exception as e:
+                        avisos.append(f"{nombre} {t}: {e}")
+        if not partidos:
+            ESTADO_NUEVAS.update(estado="error", error="No se descargaron partidos", resultado={"avisos": avisos})
+            return
+        ESTADO_NUEVAS["avance"] = f"calculando con {len(partidos)} partidos"
+        res = await asyncio.to_thread(evaluar_nuevas, partidos)
+        ESTADO_NUEVAS.update(estado="terminado", avance="listo", resultado={
+            "como_leer": "Se usa la configuración YA fijada para las 10 ligas (no se reajustó nada), por lo que "
+                         "esto es una prueba fuera de muestra. Brier más bajo es mejor.",
+            "partidos_descargados": len(partidos), "columnas_por_liga": columnas,
+            "ligas": res, "avisos": avisos})
+    except Exception as e:
+        ESTADO_NUEVAS.update(estado="error", error=str(e))
+
+
+@router.post("/ejecutar_nuevas")
+async def ejecutar_nuevas(background: BackgroundTasks, temporadas: int = Query(5, ge=2, le=8)):
+    if ESTADO_NUEVAS["estado"] == "corriendo":
+        return {"mensaje": "Ya hay una prueba en curso", "avance": ESTADO_NUEVAS["avance"]}
+    background.add_task(_ejecutar_nuevas, temporadas)
+    return {"mensaje": "Prueba de T1, P1, N1 y B1 iniciada. Consulta GET /api/v1/validacion2/resultado_nuevas"}
+
+
+@router.get("/resultado_nuevas")
+async def resultado_nuevas():
+    return ESTADO_NUEVAS
