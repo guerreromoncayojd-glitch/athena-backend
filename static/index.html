@@ -1,634 +1,665 @@
-<!DOCTYPE html>
-<html lang="es">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Proyecto Athena — Índice Athena</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
-<style>
-  :root{
-    --pitch-dark:#0B1F17;
-    --pitch-line:#15311F;
-    --pitch-line-2:#1C3A2C;
-    --chalk:#F2F5F0;
-    --floodlight:#FFD166;
-    --floodlight-dim:#8a7233;
-    --alert:#E4572E;
-    --muted:#7C978A;
-    --good:#6FCF97;
-  }
-  *{box-sizing:border-box;}
-  html{-webkit-font-smoothing:antialiased;}
-  body{
-    margin:0;
-    background:
-      radial-gradient(ellipse 900px 500px at 50% -10%, var(--pitch-line-2), transparent),
-      repeating-linear-gradient(90deg, rgba(255,255,255,0.02) 0 1px, transparent 1px 120px),
-      var(--pitch-dark);
-    color:var(--chalk);
-    font-family:'Inter',sans-serif;
-    min-height:100vh;
-  }
-  ::selection{background:var(--floodlight);color:var(--pitch-dark);}
+"""
+Athena en producción (v MH-1.0) — modelo validado con 16.499 partidos reales.
 
-  .tunnel{
-    border-bottom:1px solid var(--pitch-line-2);
-    padding:28px 24px 22px;
-    display:flex;
-    align-items:baseline;
-    justify-content:space-between;
-    gap:16px;
-    flex-wrap:wrap;
-  }
-  .brand{
-    font-family:'Bebas Neue',sans-serif;
-    font-size:clamp(28px,4vw,40px);
-    letter-spacing:0.04em;
-    color:var(--chalk);
-    display:flex;
-    align-items:baseline;
-    gap:10px;
-  }
-  .brand small{
-    font-family:'IBM Plex Mono',monospace;
-    font-size:12px;
-    color:var(--floodlight);
-    letter-spacing:0.12em;
-    text-transform:uppercase;
-  }
-  .status{
-    font-family:'IBM Plex Mono',monospace;
-    font-size:11px;
-    color:var(--muted);
-    letter-spacing:0.06em;
-    display:flex;
-    align-items:center;
-    gap:8px;
-  }
-  .dot{width:7px;height:7px;border-radius:50%;background:var(--muted);flex-shrink:0;}
-  .dot.on{background:var(--good);box-shadow:0 0 8px var(--good);}
-  .dot.off{background:var(--alert);box-shadow:0 0 8px var(--alert);}
+Fuente: MatchHistory (Football-Data.co.uk): resultados, córners, tiros a puerta y cuotas
+de las 5 primeras y 5 segundas divisiones europeas, más los próximos partidos con cuotas.
 
-  main{
-    max-width:1100px;
-    margin:0 auto;
-    padding:32px 24px 80px;
-    display:grid;
-    grid-template-columns:minmax(280px,380px) 1fr;
-    gap:28px;
-  }
-  @media (max-width:820px){
-    main{grid-template-columns:1fr;}
-  }
+Modelo (parámetros elegidos en el backtest con el 80% antiguo y medidos en el 20% sellado):
+  1X2   : ventana 30, vida media 12 partidos, córners 0.3 + tiros a puerta 0.3,
+          Dixon-Coles rho=-0.1, estiramiento gamma=1.05
+  Goles : ventana 30, córners 0.3 + tiros 0.3, encogimiento k=10, calibración logística
 
-  .eyebrow{
-    font-family:'IBM Plex Mono',monospace;
-    font-size:11px;
-    letter-spacing:0.14em;
-    text-transform:uppercase;
-    color:var(--floodlight-dim);
-    margin:0 0 12px;
-  }
+IMPORTANTE (resultado del backtest): Athena NO supera a las cuotas del mercado
+(Brier 0.6072 vs 0.5950). Sirve como probabilidad calibrada para filtrar partidos,
+no como señal de apuesta con ventaja.
 
-  .matchlist{display:flex;flex-direction:column;gap:2px;}
-  .match-card{
-    background:var(--pitch-line);
-    border:1px solid var(--pitch-line-2);
-    border-left:3px solid transparent;
-    padding:14px 16px;
-    cursor:pointer;
-    text-align:left;
-    width:100%;
-    color:var(--chalk);
-    font-family:inherit;
-    transition:border-color .15s ease, background .15s ease;
-  }
-  .match-card:hover{background:var(--pitch-line-2);}
-  .match-card:focus-visible{outline:2px solid var(--floodlight);outline-offset:-2px;}
-  .match-card.active{border-left-color:var(--floodlight);background:var(--pitch-line-2);}
-  .match-teams{
-    font-family:'Bebas Neue',sans-serif;
-    font-size:19px;
-    letter-spacing:0.02em;
-    line-height:1.15;
-  }
-  .match-meta{
-    font-family:'IBM Plex Mono',monospace;
-    font-size:11px;
-    color:var(--muted);
-    margin-top:5px;
-    display:flex;
-    gap:10px;
-    flex-wrap:wrap;
-  }
+Endpoints (prefijo /api/v1/produccion):
+  GET  /jornada?dias=7            informe con probabilidad de Athena y del mercado
+  POST /actualizar                 descarga datos y recalcula (también corre solo cada 6 h)
+  GET  /registro/resumen           desempeño real acumulado del modelo en producción
+  GET  /registro/picks             últimos picks registrados
+  POST /registro/resolver          fuerza la búsqueda de resultados de picks pendientes
 
-  .panel{min-height:400px;}
-  .empty-state{
-    height:100%;
-    display:flex;
-    flex-direction:column;
-    align-items:center;
-    justify-content:center;
-    text-align:center;
-    color:var(--muted);
-    font-family:'IBM Plex Mono',monospace;
-    font-size:13px;
-    padding:60px 20px;
-    border:1px dashed var(--pitch-line-2);
-  }
+Registro en dos bloques: MH-1.0 (10 ligas europeas, validado) y BASE-1.0 (Champions, Brasil
+y Libertadores con el motor básico de solo goles, "sin validar"; sin cuotas, solo acierto).
+"""
+import asyncio
+import csv
+import io
+import math
+import os
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 
-  .detail-head{
-    display:flex;
-    justify-content:space-between;
-    align-items:flex-end;
-    flex-wrap:wrap;
-    gap:14px;
-    margin-bottom:22px;
-    border-bottom:1px solid var(--pitch-line-2);
-    padding-bottom:18px;
-  }
-  .detail-title{
-    font-family:'Bebas Neue',sans-serif;
-    font-size:clamp(26px,3.4vw,36px);
-    letter-spacing:0.02em;
-  }
-  .detail-sub{
-    font-family:'IBM Plex Mono',monospace;
-    font-size:11px;
-    color:var(--muted);
-    margin-top:4px;
-  }
-  .confidence-chip{
-    font-family:'IBM Plex Mono',monospace;
-    font-size:11px;
-    border:1px solid var(--floodlight-dim);
-    color:var(--floodlight);
-    padding:6px 10px;
-    letter-spacing:0.06em;
-    white-space:nowrap;
-  }
+import httpx
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
+from sqlalchemy.orm import Session
 
-  /* Floodlight gauge */
-  .gauge-wrap{
-    display:flex;
-    justify-content:center;
-    margin:8px 0 26px;
-  }
-  .gauge-labels{
-    display:flex;
-    justify-content:space-between;
-    max-width:420px;
-    margin:0 auto 28px;
-    font-family:'IBM Plex Mono',monospace;
-    font-size:12px;
-  }
-  .gauge-labels div{text-align:center;flex:1;}
-  .gauge-labels .pct{
-    font-family:'Bebas Neue',sans-serif;
-    font-size:26px;
-    display:block;
-    color:var(--floodlight);
-  }
-  .gauge-labels .lbl{color:var(--muted);letter-spacing:0.05em;}
+from database.connection import SessionLocal, get_db
+from database.registro import RegistroPick
+from routers.validacion2 import (
+    DIVS, DIVS_NUEVAS, URL, parsear, _stats, lambdas, predecir, estirar, aplicar_platt,
+    sin_margen, _fuerza, _primera, OPEN_1X2, OPEN_OU, _fecha, _temporadas,
+    PROD_CFG_1X2, PROD_GAMMA, PROD_CFG_GOLES, PROD_PLATT15, PROD_PLATT25,
+)
 
-  .markets{
-    display:grid;
-    grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
-    gap:1px;
-    background:var(--pitch-line-2);
-    margin-bottom:26px;
-    border:1px solid var(--pitch-line-2);
-  }
-  .market{
-    background:var(--pitch-dark);
-    padding:14px 16px;
-  }
-  .market .val{
-    font-family:'Bebas Neue',sans-serif;
-    font-size:28px;
-    color:var(--chalk);
-  }
-  .market .key{
-    font-family:'IBM Plex Mono',monospace;
-    font-size:10px;
-    color:var(--muted);
-    text-transform:uppercase;
-    letter-spacing:0.06em;
-    margin-top:2px;
-  }
+router = APIRouter()
 
-  .bulletin{margin-bottom:22px;}
-  .bulletin h3{
-    font-family:'IBM Plex Mono',monospace;
-    font-size:11px;
-    letter-spacing:0.12em;
-    text-transform:uppercase;
-    color:var(--muted);
-    margin:0 0 10px;
-    display:flex;
-    align-items:center;
-    gap:8px;
-  }
-  .bulletin h3::before{content:"";width:16px;height:1px;background:var(--pitch-line-2);}
-  .bulletin ul{list-style:none;margin:0;padding:0;}
-  .bulletin li{
-    padding:10px 0;
-    border-top:1px solid var(--pitch-line-2);
-    font-size:14px;
-    line-height:1.5;
-  }
-  .bulletin li:first-child{border-top:none;}
-  .bulletin.alerts li{color:var(--alert);}
-  .notas{
-    font-size:14px;
-    line-height:1.6;
-    color:var(--chalk);
-    border-left:2px solid var(--floodlight);
-    padding-left:14px;
-    margin-top:24px;
-  }
+VERSION = "MH-1.0"
+FIXTURES_URL = "https://www.football-data.co.uk/fixtures.csv"
+CFG_1X2 = PROD_CFG_1X2       # ventana, vida media, peso córners, peso tiros, k, rho (definidas en validacion2)
+GAMMA = PROD_GAMMA
+CFG_GOLES = PROD_CFG_GOLES
+PLATT15 = PROD_PLATT15
+PLATT25 = PROD_PLATT25
+WMAX = 30
+MIN_PREVIOS = 5
+MIN_LIGA = 100
+TEMPORADAS_DESCARGA = 3
+# Ligas validadas (10 europeas) y ligas nuevas EN PRUEBA: usan el mismo modelo, pero se miden aparte con
+# POST /api/v1/validacion2/ejecutar_nuevas. Para promoverlas a validadas, moverlas de DIVS_NUEVAS a DIVS
+# en validacion2.py solo si esa prueba da el veredicto "APTA".
+DIVS_TODAS = {**DIVS, **DIVS_NUEVAS}
+LIGAS_EN_PRUEBA = set(DIVS_NUEVAS.values())
+VERSION_PRUEBA = "MH-1.0N"
+LIGAS_MH = sorted(set(DIVS_TODAS.values()))
 
-  .loading-line{
-    font-family:'IBM Plex Mono',monospace;
-    font-size:12px;
-    color:var(--floodlight);
-    animation:pulse 1.4s ease-in-out infinite;
-  }
-  @keyframes pulse{0%,100%{opacity:.4;}50%{opacity:1;}}
+# Competiciones que siguen con el motor BÁSICO (solo goles, "sin validar" en el informe).
+# Los nombres coinciden con los que guarda la BD (data_fetcher.LIGAS_MAP).
+VERSION_BASE = "BASE-1.0"
+COMPS_BASE = {"CL": "Champions League", "BSA": "Brasileirao Serie A", "CLI": "Copa Libertadores"}
+FD_URL = "https://api.football-data.org/v4"
 
-  @media (prefers-reduced-motion: reduce){
-    .loading-line{animation:none;}
-  }
+CACHE = {"estado": "sin datos", "actualizado": None, "items": [], "error": None,
+         "avisos": [], "partidos_historicos": 0, "version": VERSION}
+_LOCK = asyncio.Lock()
 
-  .btn-informe{
-    font-family:'IBM Plex Mono',monospace;font-size:12px;letter-spacing:.08em;text-transform:uppercase;
-    background:var(--floodlight);color:var(--pitch-dark);border:none;border-radius:6px;
-    padding:9px 14px;cursor:pointer;font-weight:600;
-  }
-  .btn-informe:hover{filter:brightness(1.08);}
-  .inf-resumen{border:1px solid var(--pitch-line-2);border-radius:10px;padding:16px;margin-bottom:16px;background:rgba(0,0,0,.18);}
-  .inf-resumen b{color:var(--floodlight);}
-  .inf-card{border:1px solid var(--pitch-line-2);border-radius:10px;padding:14px 16px;margin-bottom:10px;background:rgba(0,0,0,.12);}
-  .inf-top{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:baseline;}
-  .inf-teams{font-weight:600;font-size:16px;}
-  .inf-meta{font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--muted);}
-  .inf-pick{margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;}
-  .inf-prob{font-family:'Bebas Neue',sans-serif;font-size:28px;color:var(--floodlight);}
-  .tag{font-family:'IBM Plex Mono',monospace;font-size:11px;padding:3px 8px;border-radius:4px;border:1px solid var(--pitch-line-2);}
-  .tag.ms{color:var(--good);border-color:var(--good);} .tag.s{color:var(--floodlight);border-color:var(--floodlight);}
-  .tag.p,.tag.r{color:var(--alert);border-color:var(--alert);}
-  .tag.sv{color:var(--muted);border-style:dashed;}
-  .inf-card.sv{border-left:3px dashed var(--muted);}
-  .chk{display:flex;gap:8px;align-items:center;font-size:13px;margin:8px 0;cursor:pointer;}
-  .inf-risk{color:var(--alert);font-size:13px;margin-top:6px;}
-  .inf-prof{font-size:13px;color:var(--muted);margin-top:6px;}
-  .inf-sub{font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--muted);letter-spacing:.1em;text-transform:uppercase;margin:18px 0 8px;}
-  .tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px;}
-  .btn-tab{font-family:'IBM Plex Mono',monospace;font-size:12px;background:transparent;color:var(--chalk);
-    border:1px solid var(--pitch-line-2);border-radius:6px;padding:7px 11px;cursor:pointer;}
-  .btn-tab.on{background:var(--floodlight);color:var(--pitch-dark);border-color:var(--floodlight);font-weight:600;}
-  .tbl{border-collapse:collapse;margin:6px 0 12px;font-family:'IBM Plex Mono',monospace;font-size:12px;}
-  .tbl th,.tbl td{border:1px solid var(--pitch-line-2);padding:5px 10px;text-align:right;}
-  .tbl th{color:var(--muted);font-weight:500;}
-</style>
-</head>
-<body>
 
-<div class="tunnel">
-  <div class="brand">ATHENA <small>Índice&nbsp;IAI</small></div>
-  <button class="btn-informe" id="btnInforme">Informe de jornada</button>
-  <button class="btn-informe" id="btnRegistro" style="background:transparent;color:var(--floodlight);border:1px solid var(--floodlight)">Registro en vivo</button>
-  <div class="status"><span class="dot" id="statusDot"></span><span id="statusText">conectando con el backend…</span></div>
-</div>
+# ─── Hora: el fixtures.csv viene en hora del Reino Unido ─────
+def _ultimo_domingo(y, m):
+    d = datetime(y, m, 31)
+    while d.weekday() != 6:
+        d -= timedelta(days=1)
+    return d
 
-<main>
-  <section>
-    <p class="eyebrow">Próximos partidos</p>
-    <div class="matchlist" id="matchlist">
-      <div class="loading-line">Cargando calendario…</div>
-    </div>
-  </section>
 
-  <section class="panel" id="panel">
-    <div class="empty-state">Selecciona un partido<br>para ver el análisis IAI</div>
-  </section>
-</main>
+def uk_a_utc(dt):
+    ini = _ultimo_domingo(dt.year, 3).replace(hour=1)
+    fin = _ultimo_domingo(dt.year, 10).replace(hour=1)
+    verano = ini <= dt < fin
+    return (dt - timedelta(hours=1 if verano else 0)).replace(tzinfo=timezone.utc)
 
-<script>
-const API_BASE = "https://athena-backend-production-273f.up.railway.app/api/v1";
-let matches = [];
-let selectedId = null;
 
-const statusDot = document.getElementById('statusDot');
-const statusText = document.getElementById('statusText');
-const matchlistEl = document.getElementById('matchlist');
-const panelEl = document.getElementById('panel');
+# ─── Lectura de próximos partidos ────────────────────────────
+def parsear_fixtures(texto):
+    out = []
+    for row in csv.DictReader(io.StringIO(texto.lstrip("﻿"))):
+        div = (row.get("Div") or "").strip()
+        if div not in DIVS_TODAS:
+            continue
+        d = _fecha(row.get("Date", "") or "")
+        L, V = (row.get("HomeTeam") or "").strip(), (row.get("AwayTeam") or "").strip()
+        if not d or not L or not V:
+            continue
+        try:
+            hh, mm = [int(x) for x in (row.get("Time") or "12:00").strip().split(":")]
+        except Exception:
+            hh, mm = 12, 0
+        ab, fuente = _primera(row, OPEN_1X2)
+        ou, _ = _primera(row, OPEN_OU)
+        out.append({"liga": DIVS_TODAS[div], "L": L, "V": V, "fecha_local": d,
+                    "fecha_utc": uk_a_utc(d.replace(hour=hh, minute=mm)),
+                    "odds": ab, "fuente_cuotas": fuente, "odds_ou": ou})
+    return out
 
-function fmtFecha(iso){
-  if(!iso) return 'Fecha por confirmar';
-  const d = new Date(iso);
-  if(isNaN(d)) return iso;
-  return d.toLocaleString('es-ES', {weekday:'short', day:'numeric', month:'short', hour:'2-digit', minute:'2-digit'});
-}
 
-async function cargarPartidos(){
-  try{
-    const r = await fetch(`${API_BASE}/partidos/proximos/resumen`);
-    if(!r.ok) throw new Error('HTTP '+r.status);
-    matches = await r.json();
-    statusDot.className = 'dot on';
-    statusText.textContent = `en vivo — ${matches.length} partidos cargados`;
-    renderMatchlist();
-  }catch(err){
-    statusDot.className = 'dot off';
-    statusText.textContent = 'no se pudo conectar con el backend';
-    matchlistEl.innerHTML = `<div class="empty-state" style="border:none;padding:20px 0;">No se pudo cargar el calendario.<br>${err.message}</div>`;
-  }
-}
+# ─── Estado del modelo con todo el historial ─────────────────
+def construir_estado(partidos):
+    estado = {}
+    por_liga = defaultdict(list)
+    for p in partidos:
+        por_liga[p["liga"]].append(p)
+    for liga, lista in por_liga.items():
+        lista.sort(key=lambda p: p["fecha"])
+        hist = defaultdict(list)
+        s = {"n": 0, "gl": 0.0, "gv": 0.0, "c": 0.0, "nc": 0, "s": 0.0, "ns": 0}
+        for p in lista:
+            L, V = p["L"], p["V"]
+            hist[L].append((p["gl"], p["gv"], p["cl"], p["cv"], p["sl"], p["sv"]))
+            hist[V].append((p["gv"], p["gl"], p["cv"], p["cl"], p["sv"], p["sl"]))
+            hist[L], hist[V] = hist[L][-WMAX:], hist[V][-WMAX:]
+            s["n"] += 1; s["gl"] += p["gl"]; s["gv"] += p["gv"]
+            if p["cl"] is not None and p["cv"] is not None:
+                s["c"] += p["cl"] + p["cv"]; s["nc"] += 2
+            if p["sl"] is not None and p["sv"] is not None:
+                s["s"] += p["sl"] + p["sv"]; s["ns"] += 2
+        estado[liga] = {"hist": hist, "s": s}
+    return estado
 
-function renderMatchlist(){
-  if(!matches.length){
-    matchlistEl.innerHTML = `<div class="empty-state" style="border:none;padding:20px 0;">No hay partidos próximos registrados.</div>`;
-    return;
-  }
-  matchlistEl.innerHTML = matches.map(m => `
-    <button class="match-card ${m.id===selectedId?'active':''}" data-id="${m.id}">
-      <div class="match-teams">${m.local} <span style="color:var(--muted);font-size:14px;">vs</span> ${m.visitante}</div>
-      <div class="match-meta"><span>${m.liga||''}</span><span>${fmtFecha(m.fecha)}</span></div>
-    </button>
-  `).join('');
-  matchlistEl.querySelectorAll('.match-card').forEach(btn=>{
-    btn.addEventListener('click', ()=> seleccionarPartido(parseInt(btn.dataset.id)));
-  });
-}
 
-async function seleccionarPartido(id){
-  selectedId = id;
-  renderMatchlist();
-  const m = matches.find(x=>x.id===id);
-  panelEl.innerHTML = `<div class="loading-line">Calculando Índice Athena para ${m.local} vs ${m.visitante}…</div>`;
+def _pois(k, lam):
+    return (lam ** k) * math.exp(-lam) / math.factorial(k)
 
-  try{
-    const r = await fetch(`${API_BASE}/iai/partido/${id}`);
-    if(!r.ok) throw new Error('HTTP '+r.status);
-    const p = await r.json();
-    renderDetalle(m, p);
-  }catch(err){
-    panelEl.innerHTML = `<div class="empty-state">No se pudo calcular el pronóstico.<br>${err.message}</div>`;
-  }
-}
 
-function barraGauge(local, empate, visitante){
-  return `
-  <div style="max-width:460px;margin:0 auto;">
-    <div style="display:flex;height:34px;border:1px solid var(--pitch-line-2);overflow:hidden;">
-      <div style="width:${local}%;background:var(--floodlight);"></div>
-      <div style="width:${empate}%;background:var(--muted);"></div>
-      <div style="width:${visitante}%;background:var(--alert);"></div>
-    </div>
-  </div>`;
-}
+def predecir_partido(estado, liga, L, V):
+    e = estado.get(liga)
+    if not e or e["s"]["n"] < MIN_LIGA:
+        return None
+    hist, s = e["hist"], e["s"]
+    if len(hist.get(L, [])) < MIN_PREVIOS or len(hist.get(V, [])) < MIN_PREVIOS:
+        return None
+    med = {"gl": s["gl"] / s["n"], "gv": s["gv"] / s["n"], "g": (s["gl"] + s["gv"]) / (2 * s["n"]),
+           "c": s["c"] / s["nc"] if s["nc"] else None, "s": s["s"] / s["ns"] if s["ns"] else None}
+    st = {}
+    for W, hl in {(CFG_1X2[0], CFG_1X2[1]), (CFG_GOLES[0], CFG_GOLES[1])}:
+        st[(W, hl)] = (_stats(hist[L], W, hl), _stats(hist[V], W, hl))
+    feat = {"st": st, "med": med}
 
-function renderDetalle(m, p){
-  const factores = (p.factores_clave||[]).length
-    ? p.factores_clave.map(f=>`<li>${f}</li>`).join('')
-    : '<li style="color:var(--muted);">Sin factores destacados para este partido.</li>';
-  const alertas = (p.alertas||[]).length
-    ? p.alertas.map(a=>`<li>${a}</li>`).join('')
-    : '';
+    ll, lv = lambdas(feat, *CFG_1X2[:5])
+    q = estirar(predecir(ll, lv, CFG_1X2[5])[:3], GAMMA)
+    ll2, lv2 = lambdas(feat, *CFG_GOLES[:5])
+    pg = predecir(ll2, lv2, CFG_GOLES[5])
+    o15, o25 = aplicar_platt(pg[3], *PLATT15), aplicar_platt(pg[4], *PLATT25)
+    lam = ll2 + lv2
+    menos35 = sum(_pois(k, lam) for k in range(4))          # sin calibrar
 
-  panelEl.innerHTML = `
-    <div class="detail-head">
-      <div>
-        <div class="detail-title">${m.local} vs ${m.visitante}</div>
-        <div class="detail-sub">${m.liga||''} · ${fmtFecha(m.fecha)} · modelo v${p.version_modelo||'—'}</div>
-      </div>
-      <div class="confidence-chip">CONFIANZA ${p.confianza_global}/100</div>
-    </div>
+    sl, sv = st[(CFG_1X2[0], CFG_1X2[1])]
+    att_l = _fuerza(sl, med, CFG_1X2[4], CFG_1X2[2], CFG_1X2[3], True)
+    def_l = _fuerza(sl, med, CFG_1X2[4], CFG_1X2[2], CFG_1X2[3], False)
+    att_v = _fuerza(sv, med, CFG_1X2[4], CFG_1X2[2], CFG_1X2[3], True)
+    def_v = _fuerza(sv, med, CFG_1X2[4], CFG_1X2[2], CFG_1X2[3], False)
+    return {"p": q, "o15": o15, "o25": o25, "menos35": menos35, "lam": lam,
+            "perfil": (perfil(att_l, def_l), perfil(att_v, def_v)),
+            "previos": (len(hist[L]), len(hist[V]))}
 
-    <p class="eyebrow" style="text-align:center;">1x2 — Índice Athena</p>
-    <div class="gauge-labels">
-      <div><span class="pct">${p.victoria_local}</span><span class="lbl">LOCAL</span></div>
-      <div><span class="pct">${p.empate}</span><span class="lbl">EMPATE</span></div>
-      <div><span class="pct">${p.victoria_visitante}</span><span class="lbl">VISITANTE</span></div>
-    </div>
-    <div class="gauge-wrap">${barraGauge(p.victoria_local, p.empate, p.victoria_visitante)}</div>
 
-    <div class="markets">
-      <div class="market"><div class="val">${p.mas_25_goles}</div><div class="key">+2.5 goles</div></div>
-      <div class="market"><div class="val">${p.mas_35_goles}</div><div class="key">+3.5 goles</div></div>
-      <div class="market"><div class="val">${p.ambos_anotan}</div><div class="key">Ambos anotan</div></div>
-      <div class="market"><div class="val">${p.mas_75_corners}</div><div class="key">+7.5 córners</div></div>
-      <div class="market"><div class="val">${p.mas_85_corners}</div><div class="key">+8.5 córners</div></div>
-      <div class="market"><div class="val">${p.mas_95_corners}</div><div class="key">+9.5 córners</div></div>
-      <div class="market"><div class="val">${p.mas_105_corners}</div><div class="key">+10.5 córners</div></div>
-      <div class="market"><div class="val">${p.mas_25_tarjetas}</div><div class="key">+2.5 tarjetas</div></div>
-      <div class="market"><div class="val">${p.mas_35_tarjetas}</div><div class="key">+3.5 tarjetas</div></div>
-      <div class="market"><div class="val">${p.mas_45_tarjetas}</div><div class="key">+4.5 tarjetas</div></div>
-    </div>
+def perfil(att, deff):
+    """att/def relativos al promedio de la liga (1.0 = promedio; defensa alta = recibe más)."""
+    if att >= 1.15 and deff <= 0.9:
+        return "dominante (ataca bien y defiende bien)"
+    if att >= 1.15 and deff > 1.1:
+        return "ofensivo y frágil atrás"
+    if att >= 1.15:
+        return "ofensivo"
+    if deff <= 0.85 and att < 0.95:
+        return "defensivo (cierra y marca poco)"
+    if deff <= 0.85:
+        return "defensivo sólido"
+    if att < 0.85 and deff > 1.1:
+        return "débil en ambas áreas"
+    return "equilibrado"
 
-    <div class="bulletin">
-      <h3>Factores clave</h3>
-      <ul>${factores}</ul>
-    </div>
 
-    ${alertas ? `<div class="bulletin alerts"><h3>Alertas</h3><ul>${alertas}</ul></div>` : ''}
+def _nivel(prob, riesgos):
+    if riesgos and prob < 80:
+        return "PRECAUCION"
+    if prob >= 85 and not riesgos:
+        return "MUY SEGURO"
+    if prob >= 75:
+        return "SEGURO"
+    return "RIESGOSO"
 
-    <p class="notas">${p.notas_analiticas||''}</p>
-  `;
-}
 
-const NIVEL_CLASE = {"MUY SEGURO":"ms","SEGURO":"s","PRECAUCION":"p","RIESGOSO":"r"};
-// Sin validar = cualquier partido que NO viene del modelo validado (MatchHistory, 10 ligas europeas)
-const esSV = a => a.validado===false || a.fuente!=='MatchHistory';
+def armar_item(fx, pr, n):
+    p1, px, p2 = pr["p"]
+    L, V = fx["L"], fx["V"]
+    ops = {f"1X ({L} gana o empata)": p1 + px, f"X2 ({V} gana o empata)": px + p2,
+           "12 (no hay empate)": p1 + p2}
+    dc, prob_dc = max(ops.items(), key=lambda kv: kv[1])
+    gops = {"Más de 1.5 goles": pr["o15"], "Menos de 3.5 goles": pr["menos35"],
+            "Más de 2.5 goles": pr["o25"], "Menos de 2.5 goles": 1 - pr["o25"]}
+    gp, prob_g = max(gops.items(), key=lambda kv: kv[1])
 
-function tarjetaInforme(a, n){
-  const rs = (a.riesgos||[]).map(x=>`<div class="inf-risk">⚠ ${x}</div>`).join('');
-  return `<div class="inf-card ${esSV(a)?'sv':''}">
-    <div class="inf-top">
-      <div class="inf-teams">${n?n+'. ':''}${a.partido} ${esSV(a)?'<span class="tag sv">SIN VALIDAR</span>':''}</div>
-      <div class="inf-meta">${a.liga} · ${fmtFecha(a.fecha)}</div>
-    </div>
-    <div class="inf-pick">
-      <span class="inf-prob">${a.probabilidad}%</span>
-      <span><b>${a.apuesta_segura}</b></span>
-      <span class="tag ${NIVEL_CLASE[a.nivel]||'r'}">${a.nivel}</span>
-    </div>
-    <div class="inf-prof">Perfil: ${a.perfiles.local} · ${a.perfiles.visitante}</div>
-    <div class="inf-prof">1X2: ${a['1x2'].local}% / ${a['1x2'].empate}% / ${a['1x2'].visitante}% · probabilidad del resultado más probable ${a.confianza_modelo}%</div>
-    ${a.goles ? `<div class="inf-prof">Goles: ${a.goles.apuesta_segura} (${a.goles.probabilidad}%) · esperados ${a.goles.goles_esperados}${a.goles['mercado_mas_2.5_%']!=null?` · mercado Más de 2.5: ${a.goles['mercado_mas_2.5_%']}%`:''}</div>` : ''}
-    ${a.mercado ? `<div class="inf-prof">Cuotas ${a.mercado.cuotas.join(' / ')} → mercado ${a.mercado['prob_mercado_%'].join('% / ')}% · Athena − mercado ${a.mercado.dif_athena_menos_mercado_pts.map(x=>(x>0?'+':'')+x).join(' / ')} pts · doble oportunidad según mercado ${a.mercado['prob_dc_mercado_%']}%</div>` : ''}
-    <div class="inf-prof" style="opacity:.7">${a.fuente==='MatchHistory' ? 'Modelo '+a.modelo+' (validado con 16.499 partidos)' : 'Estimación básica de solo goles, SIN VALIDAR en esta competición: no se ha medido su acierto (ver Registro en vivo). Tómala como orientación.'}</div>
-    ${rs}
-  </div>`;
-}
+    mercado = None
+    dif = None
+    if fx["odds"]:
+        pm = sin_margen(fx["odds"])
+        dif = [round((pr["p"][i] - pm[i]) * 100, 1) for i in range(3)]
+        tok = dc.split(" ")[0]
+        pm_dc = {"1X": pm[0] + pm[1], "X2": pm[1] + pm[2], "12": pm[0] + pm[2]}[tok]
+        mercado = {"cuotas": fx["odds"], "fuente_cuotas": fx["fuente_cuotas"],
+                   "prob_mercado_%": [round(x * 100, 1) for x in pm],
+                   "dif_athena_menos_mercado_pts": dif,
+                   "prob_dc_mercado_%": round(pm_dc * 100, 1)}
+    mkt25 = None
+    if fx["odds_ou"]:
+        mkt25 = round(sin_margen(fx["odds_ou"])[0] * 100, 1)
 
-let informeData = null;
-let diaSel = 'todos';
-let nPicks = 4;
-let incluirSV = false;
+    riesgos = []
+    if min(pr["previos"]) < 10:
+        riesgos.append("Pocos partidos previos de uno de los equipos")
+    if max(p1, p2) < 0.40:
+        riesgos.append("Partido muy parejo")
+    if px >= 0.30:
+        riesgos.append("Alta probabilidad de empate")
+    if dif and max(abs(x) for x in dif) >= 8:
+        riesgos.append("Athena difiere del mercado en 8 puntos o más (el mercado suele estar mejor informado: lesiones, alineaciones)")
 
-function claveDia(iso){
-  const d = new Date(iso);
-  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
-}
-function etiquetaDia(clave){
-  const [y,m,d] = clave.split('-').map(Number);
-  const f = new Date(y,m-1,d);
-  const hoy = new Date(); hoy.setHours(0,0,0,0);
-  const dif = Math.round((f-hoy)/86400000);
-  const txt = f.toLocaleDateString('es-ES',{weekday:'short',day:'numeric',month:'short'});
-  return dif===0 ? 'Hoy · '+txt : dif===1 ? 'Mañana · '+txt : txt;
-}
-function productoProb(lista, campo){
-  let p = 1; lista.forEach(a=>{ p *= campo(a)/100; });
-  return Math.round(p*1000)/10;
-}
-
-function renderInforme(){
-  const d = informeData;
-  const todos = d.todos_los_partidos.slice().sort((a,b)=> new Date(a.fecha)-new Date(b.fecha));
-  const dias = [...new Set(todos.map(a=>claveDia(a.fecha)))];
-  const delDia = diaSel==='todos' ? todos : todos.filter(a=>claveDia(a.fecha)===diaSel);
-
-  // Combinadas recalculadas para el día elegido
-  const base = incluirSV ? delDia : delDia.filter(a=>!esSV(a));
-  const nSV = delDia.filter(esSV).length;
-  const aptosDC = base.filter(a=>a.probabilidad>=70)
-    .sort((a,b)=> (b.probabilidad-8*b.riesgos.length)-(a.probabilidad-8*a.riesgos.length)).slice(0,nPicks);
-  const aptosG = base.filter(a=>a.goles && a.goles.probabilidad>=70)
-    .sort((a,b)=> b.goles.probabilidad-a.goles.probabilidad).slice(0,nPicks);
-
-  const tabs = ['todos',...dias].map(k=>`<button class="btn-tab ${k===diaSel?'on':''}" data-dia="${k}">${k==='todos'?'Todos los días':etiquetaDia(k)}</button>`).join('');
-  const nbtns = [2,3,4,6,8].map(n=>`<button class="btn-tab ${n===nPicks?'on':''}" data-n="${n}">${n}</button>`).join('');
-
-  const cardGoles = (a,i)=>`<div class="inf-card"><div class="inf-top"><div class="inf-teams">${i+1}. ${a.partido}</div><div class="inf-meta">${a.liga} · ${fmtFecha(a.fecha)}</div></div><div class="inf-pick"><span class="inf-prob">${a.goles.probabilidad}%</span><span><b>${a.goles.apuesta_segura}</b></span></div><div class="inf-prof">Goles esperados: ${a.goles.goles_esperados} · ${a.perfiles.local} · ${a.perfiles.visitante}</div></div>`;
-
-  const ids = new Set(aptosDC.map(a=>a.partido_id));
-  const resto = delDia.filter(a=>!ids.has(a.partido_id)).map(a=>tarjetaInforme(a,0)).join('');
-
-  panelEl.innerHTML = `
-    <div class="inf-sub" style="margin-top:0">Día</div>
-    <div class="tabs">${tabs}</div>
-    <div class="inf-sub">Picks por boleto</div>
-    <div class="tabs">${nbtns}</div>
-    <label class="chk"><input type="checkbox" id="chkSV" ${incluirSV?'checked':''}> Incluir partidos SIN VALIDAR en las combinadas${nSV?` (${nSV} ese día)`:''}</label>
-    <div class="inf-resumen">
-      <div class="inf-prof">${d.estadoNota||''}</div>
-      <div>Partidos ese día: <b>${delDia.length}</b></div>
-      <div>Doble oportunidad: <b>${aptosDC.length} picks</b> · acertar TODOS: <b>${aptosDC.length?productoProb(aptosDC,a=>a.probabilidad):0}%</b></div>
-      <div>Goles: <b>${aptosG.length} picks</b> · acertar TODOS: <b>${aptosG.length?productoProb(aptosG,a=>a.goles.probabilidad):0}%</b></div>
-      <div class="inf-prof">${d.combinada_sugerida.nota}</div>
-    </div>
-    <div class="inf-sub">Picks recomendados (de más a menos seguro)</div>
-    ${aptosDC.map((a,i)=>tarjetaInforme(a,i+1)).join('') || '<div class="empty-state">Ningún partido validado supera la probabilidad mínima ese día.'+(nSV&&!incluirSV?' Hay '+nSV+' sin validar: marca la casilla si quieres verlos en las combinadas.':'')+'</div>'}
-    <div class="inf-sub">Combinada de goles</div>
-    ${aptosG.map(cardGoles).join('') || '<div class="empty-state">Sin picks de goles ese día.</div>'}
-    <div class="inf-prof">Córners y tarjetas: ${d.corners_y_tarjetas}</div>
-    <div class="inf-sub">Resto de partidos de ese día</div>
-    ${resto}
-    <p class="notas">${d.aviso}</p>`;
-
-  const chk = document.getElementById('chkSV');
-  if(chk) chk.addEventListener('change',()=>{incluirSV=chk.checked;renderInforme();});
-  panelEl.querySelectorAll('[data-dia]').forEach(b=>b.addEventListener('click',()=>{diaSel=b.dataset.dia;renderInforme();}));
-  panelEl.querySelectorAll('[data-n]').forEach(b=>b.addEventListener('click',()=>{nPicks=parseInt(b.dataset.n);renderInforme();}));
-}
-
-async function pedir(url){
-  const r = await fetch(url);
-  if(!r.ok) throw new Error('HTTP '+r.status);
-  return r.json();
-}
-
-async function cargarInforme(){
-  selectedId = null;
-  renderMatchlist();
-  panelEl.innerHTML = '<div class="loading-line">Athena está analizando la jornada…</div>';
-  try{
-    const [rn, ro] = await Promise.allSettled([
-      pedir(`${API_BASE}/produccion/jornada?dias=7`),
-      pedir(`${API_BASE}/informe/jornada?dias=7&max_picks=15&prob_minima=70`)
-    ]);
-    const nuevo = rn.status==='fulfilled' ? rn.value : null;
-    const viejo = ro.status==='fulfilled' ? ro.value : null;
-    if(!nuevo && !viejo) throw new Error('no respondió ninguna fuente');
-    const itemsN = (nuevo && nuevo.items) ? nuevo.items : [];
-    const ligasN = new Set(itemsN.length ? (nuevo.ligas||[]) : []);
-    const itemsV = viejo ? viejo.todos_los_partidos.filter(a=>!ligasN.has(a.liga)) : [];
-    let nota;
-    if(itemsN.length) nota = `Modelo nuevo (MatchHistory) actualizado: ${new Date(nuevo.actualizado).toLocaleString('es-ES')}. Champions, Brasil, Libertadores y otras competiciones usan una estimación básica de solo goles marcada SIN VALIDAR.`;
-    else if(nuevo && nuevo.estado==='iniciando') nota = 'El modelo nuevo está preparando sus datos (1-2 min). Por ahora se muestra el modelo simple; vuelve a pulsar el botón en un minuto.';
-    else nota = 'Modelo nuevo sin datos por ahora: se muestra el modelo simple.' + (nuevo && nuevo.error ? ' ('+nuevo.error+')' : '');
-    informeData = {
-      todos_los_partidos: [...itemsN, ...itemsV],
-      combinada_sugerida: {nota: viejo ? viejo.combinada_sugerida.nota : 'La probabilidad de acertar TODOS es el producto de las individuales.'},
-      corners_y_tarjetas: viejo ? viejo.corners_y_tarjetas : 'No disponible.',
-      aviso: (nuevo && nuevo.aviso) ? nuevo.aviso : (viejo ? viejo.aviso : ''),
-      estadoNota: nota
-    };
-    diaSel = 'todos';
-    renderInforme();
-  }catch(err){
-    panelEl.innerHTML = `<div class="empty-state">No se pudo generar el informe.<br>${err.message}</div>`;
-  }
-}
-
-function tablaCal(c){
-  if(!c) return '<div class="inf-prof">Sin datos todavía.</div>';
-  const f = c.por_rango.map(r=>`<tr><td>${r['rango_%']}</td><td>${r.picks}</td><td>${r['predicho_medio_%']}%</td><td>${r['acierto_real_%']}%</td></tr>`).join('');
-  return `<div class="inf-prof">${c.picks} picks · predicho ${c['predicho_medio_%']}% · acierto real <b>${c['acierto_real_%']}%</b></div>
-    <table class="tbl"><tr><th>Rango</th><th>Picks</th><th>Predicho</th><th>Real</th></tr>${f}</table>`;
-}
-
-async function cargarRegistro(){
-  selectedId = null;
-  renderMatchlist();
-  panelEl.innerHTML = '<div class="loading-line">Cargando el registro en vivo…</div>';
-  try{
-    const d = await pedir(`${API_BASE}/produccion/registro/resumen`);
-    let h = `<div class="inf-resumen">
-      <div>Modelo: <b>${d.version_modelo}</b></div>
-      <div>Picks registrados: <b>${d.picks_registrados}</b> · resueltos: <b>${d.resueltos}</b> · pendientes: <b>${d.pendientes}</b></div>
-      ${d.desde ? `<div class="inf-prof">Periodo resuelto: ${d.desde} a ${d.hasta}</div>` : ''}
-      <div class="inf-prof">Cada partido se guarda UNA vez antes de empezar, con las probabilidades y cuotas de ese momento. Nunca se modifica después.</div>
-    </div>`;
-    if(d.nota) h += `<div class="empty-state">${d.nota}</div>`;
-    if(d['1x2_vs_mercado']){
-      const m = d['1x2_vs_mercado'];
-      h += `<div class="inf-sub">1X2: Athena contra el mercado (más bajo es mejor)</div>
-        <div class="inf-card"><div class="inf-prof">${m.partidos} partidos · Brier Athena <b>${m.brier_athena}</b> vs mercado <b>${m.brier_mercado}</b> · logloss ${m.logloss_athena} vs ${m.logloss_mercado}</div>
-        <div class="inf-prof">${m.nota}</div></div>`;
+    en_prueba = fx["liga"] in LIGAS_EN_PRUEBA
+    if en_prueba:
+        riesgos.append("Liga nueva en prueba: el modelo aún no se ha medido aquí")
+    prob_dc_pct = round(min(prob_dc * 100, 99.0), 1)
+    return {
+        "partido_id": f"mh-{n}",
+        "fecha": fx["fecha_utc"].isoformat(),
+        "liga": fx["liga"], "partido": f"{L} vs {V}",
+        "perfiles": {"local": pr["perfil"][0], "visitante": pr["perfil"][1]},
+        "goles": {"goles_esperados": round(pr["lam"], 2),
+                  "opciones": {k: round(v * 100, 1) for k, v in gops.items()},
+                  "apuesta_segura": gp, "probabilidad": round(prob_g * 100, 1),
+                  "mercado_mas_2.5_%": mkt25},
+        "1x2": {"local": round(p1 * 100, 1), "empate": round(px * 100, 1), "visitante": round(p2 * 100, 1)},
+        "apuesta_segura": dc, "probabilidad": prob_dc_pct,
+        "nivel": _nivel(prob_dc_pct, riesgos), "riesgos": riesgos,
+        "confianza_modelo": round(max(p1, px, p2) * 100, 1),
+        "fuente": "MatchHistory", "modelo": VERSION_PRUEBA if en_prueba else VERSION, "mercado": mercado,
+        "validado": not en_prueba,
+        "etiqueta": "liga en prueba (sin validar)" if en_prueba else "validado",
     }
-    if(d.resueltos){
-      h += `<div class="inf-sub">Doble oportunidad: ¿acierta lo que predice?</div>${tablaCal(d.doble_oportunidad)}
-            <div class="inf-sub">Goles: ¿acierta lo que predice?</div>${tablaCal(d.goles)}
-            <p class="notas">${d.aviso}</p>`;
-    }
-    const b = d.motor_basico;
-    if(b){
-      h += `<div class="inf-sub">Motor básico — SIN VALIDAR (${(b.competiciones||[]).join(', ')||'Champions, Brasil, Libertadores'})</div>
-        <div class="inf-resumen">
-          <div>Picks registrados: <b>${b.picks_registrados}</b> · resueltos: <b>${b.resueltos}</b> · pendientes: <b>${b.pendientes}</b></div>
-          <div class="inf-prof">Sin cuotas guardadas: aquí solo se mide si la probabilidad que dice el motor coincide con lo que pasa.</div>
-        </div>`;
-      if(b.nota) h += `<div class="empty-state">${b.nota}</div>`;
-      if(b.resueltos){
-        h += `<div class="inf-sub">Doble oportunidad (motor básico)</div>${tablaCal(b.doble_oportunidad)}
-              <div class="inf-sub">Goles (motor básico)</div>${tablaCal(b.goles)}
-              <p class="notas">${b.aviso}</p>`;
-      }
-    }
-    panelEl.innerHTML = h;
-  }catch(err){
-    panelEl.innerHTML = `<div class="empty-state">No se pudo cargar el registro.<br>${err.message}</div>`;
-  }
-}
-document.getElementById('btnInforme').addEventListener('click', cargarInforme);
-document.getElementById('btnRegistro').addEventListener('click', cargarRegistro);
 
-cargarPartidos();
-</script>
-</body>
-</html>
+
+# ─── Registro: lógica pura (probada sin base de datos) ───────
+def evaluar_dc(pick, gl, gv):
+    tok = (pick or "").split(" ")[0]
+    return {"1X": gl >= gv, "X2": gv >= gl, "12": gl != gv}.get(tok)
+
+
+def evaluar_goles(pick, gl, gv):
+    t = gl + gv
+    if pick.startswith("Más de 1.5"): return t > 1.5
+    if pick.startswith("Más de 2.5"): return t > 2.5
+    if pick.startswith("Menos de 2.5"): return t < 2.5
+    if pick.startswith("Menos de 3.5"): return t < 3.5
+    return None
+
+
+def indexar_resultados(partidos):
+    idx = defaultdict(list)
+    for p in partidos:
+        idx[(p["liga"], p["L"], p["V"])].append((p["fecha"], p["gl"], p["gv"]))
+    return idx
+
+
+def buscar_resultado(idx, liga, local, visita, fecha):
+    """Resultado del partido con el mismo par de equipos a ±3 días de la fecha prevista."""
+    mejor = None
+    for f, gl, gv in idx.get((liga, local, visita), []):
+        d = abs((f.date() - fecha.date()).days)
+        if d <= 3 and (mejor is None or d < mejor[0]):
+            mejor = (d, gl, gv)
+    return (mejor[1], mejor[2]) if mejor else None
+
+
+def _bin(p):
+    for lo, hi in ((0, 60), (60, 70), (70, 80), (80, 90), (90, 101)):
+        if lo <= p < hi:
+            return f"{lo}-{min(hi, 100)}"
+    return "?"
+
+
+def resumen_registro(filas):
+    """filas: lista de dicts con las columnas de RegistroPick."""
+    res = [f for f in filas if f["resuelto"]]
+    out = {"picks_registrados": len(filas), "resueltos": len(res), "pendientes": len(filas) - len(res)}
+    if not res:
+        out["nota"] = "Aún no hay partidos resueltos. Los resultados se completan solos después de cada jornada."
+        return out
+    out["desde"] = min(f["fecha_partido"] for f in res).date().isoformat()
+    out["hasta"] = max(f["fecha_partido"] for f in res).date().isoformat()
+
+    # 1X2: Athena contra el mercado (cuotas del momento del registro, sin margen)
+    ba = bm = la = lm = 0.0
+    n = 0
+    for f in res:
+        if not (f["cuota_local"] and f["cuota_empate"] and f["cuota_visita"]):
+            continue
+        real = 0 if f["goles_local"] > f["goles_visita"] else (1 if f["goles_local"] == f["goles_visita"] else 2)
+        pa = [f["p_local"], f["p_empate"], f["p_visita"]]
+        pm = sin_margen([f["cuota_local"], f["cuota_empate"], f["cuota_visita"]])
+        ba += sum((pa[i] - (1 if i == real else 0)) ** 2 for i in range(3))
+        bm += sum((pm[i] - (1 if i == real else 0)) ** 2 for i in range(3))
+        la += -math.log(max(pa[real], 1e-3)); lm += -math.log(max(pm[real], 1e-3))
+        n += 1
+    if n:
+        out["1x2_vs_mercado"] = {"partidos": n, "brier_athena": round(ba / n, 4), "brier_mercado": round(bm / n, 4),
+                                 "logloss_athena": round(la / n, 4), "logloss_mercado": round(lm / n, 4),
+                                 "nota": "Referencia del backtest: Athena 0.6072 vs mercado 0.5950 (más bajo es mejor)."}
+
+    def calib(clave_pick, clave_prob, ev):
+        g = defaultdict(list)
+        tot = []
+        for f in res:
+            a = ev(f[clave_pick], f["goles_local"], f["goles_visita"])
+            if a is None:
+                continue
+            g[_bin(f[clave_prob])].append((f[clave_prob], 1 if a else 0))
+            tot.append((f[clave_prob], 1 if a else 0))
+        if not tot:
+            return None
+        filas_ = [{"rango_%": k, "picks": len(v), "predicho_medio_%": round(sum(p for p, _ in v) / len(v), 1),
+                   "acierto_real_%": round(sum(a for _, a in v) / len(v) * 100, 1)}
+                  for k, v in sorted(g.items())]
+        return {"picks": len(tot), "predicho_medio_%": round(sum(p for p, _ in tot) / len(tot), 1),
+                "acierto_real_%": round(sum(a for _, a in tot) / len(tot) * 100, 1), "por_rango": filas_}
+
+    out["doble_oportunidad"] = calib("pick_dc", "prob_dc", evaluar_dc)
+    out["goles"] = calib("pick_goles", "prob_goles", evaluar_goles)
+    out["aviso"] = ("Con pocos picks el resultado es ruido: no saques conclusiones hasta tener al menos "
+                    "300 resueltos por mercado.")
+    return out
+
+
+# ─── Descarga y actualización ────────────────────────────────
+async def _bajar(client, sem, url):
+    async with sem:
+        try:
+            r = await client.get(url)
+            if r.status_code != 200:
+                return None, f"HTTP {r.status_code} {url.split('/')[-2:]}"
+            return r.content.decode("utf-8-sig", errors="replace"), None
+        except Exception as e:
+            return None, f"{url}: {e}"
+
+
+async def _descargar():
+    sem = asyncio.Semaphore(5)
+    avisos, partidos, fixtures = [], [], []
+    async with httpx.AsyncClient(timeout=40, follow_redirects=True,
+                                 headers={"User-Agent": "Mozilla/5.0 Athena"}) as client:
+        tareas = [(div, t, _bajar(client, sem, URL.format(temp=t, div=div)))
+                  for div in DIVS_TODAS for t in _temporadas(TEMPORADAS_DESCARGA)]
+        tareas.append((None, None, _bajar(client, sem, FIXTURES_URL)))
+        resultados = await asyncio.gather(*[t[2] for t in tareas])
+    for (div, t, _), (txt, err) in zip(tareas, resultados):
+        if err:
+            avisos.append(err)
+            continue
+        if div is None:
+            fixtures = parsear_fixtures(txt)
+        else:
+            partidos += parsear(txt, DIVS_TODAS[div])
+    return partidos, fixtures, avisos
+
+
+def _guardar_y_resolver(preds, partidos):
+    """Guarda picks nuevos (solo de partidos que aún no empezaron) y resuelve los pendientes."""
+    db = SessionLocal()
+    nuevos = resueltos = 0
+    try:
+        ahora = datetime.now(timezone.utc)
+        for fx, pr, item in preds:
+            if fx["fecha_utc"] <= ahora:
+                continue
+            clave = f'{fx["liga"]}|{fx["fecha_local"].date()}|{fx["L"]}|{fx["V"]}'
+            if db.query(RegistroPick).filter(RegistroPick.clave == clave).first():
+                continue
+            o = fx["odds"] or [None, None, None]
+            db.add(RegistroPick(
+                clave=clave, version_modelo=item["modelo"], liga=fx["liga"], fecha_partido=fx["fecha_utc"],
+                local=fx["L"], visita=fx["V"],
+                p_local=pr["p"][0], p_empate=pr["p"][1], p_visita=pr["p"][2],
+                p_mas15=pr["o15"], p_mas25=pr["o25"],
+                pick_dc=item["apuesta_segura"], prob_dc=item["probabilidad"],
+                pick_goles=item["goles"]["apuesta_segura"], prob_goles=item["goles"]["probabilidad"],
+                cuota_local=o[0], cuota_empate=o[1], cuota_visita=o[2], cuota_fuente=fx["fuente_cuotas"],
+                resuelto=False))
+            nuevos += 1
+        db.commit()
+        resueltos = _resolver(db, partidos)
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+    return nuevos, resueltos
+
+
+def _resolver(db, partidos):
+    idx = indexar_resultados(partidos)
+    ahora = datetime.now(timezone.utc)
+    n = 0
+    pendientes = db.query(RegistroPick).filter(RegistroPick.resuelto == False).all()  # noqa: E712
+    for r in pendientes:
+        fp = r.fecha_partido
+        if fp.tzinfo is None:
+            fp = fp.replace(tzinfo=timezone.utc)
+        if fp > ahora - timedelta(hours=2):
+            continue
+        res = buscar_resultado(idx, r.liga, r.local, r.visita, fp.replace(tzinfo=None))
+        if res:
+            r.goles_local, r.goles_visita, r.resuelto = res[0], res[1], True
+            n += 1
+    db.commit()
+    return n
+
+
+# ─── Registro del motor básico (Champions, Brasil, Libertadores) ──
+async def _resultados_base(dias=12):
+    """Resultados recientes de las competiciones del motor básico (football-data.org)."""
+    token = os.getenv("FOOTBALL_DATA_TOKEN", "")
+    if not token:
+        return [], ["Motor básico: FOOTBALL_DATA_TOKEN no configurado"]
+    hoy = datetime.now(timezone.utc).date()
+    params = {"status": "FINISHED", "dateFrom": (hoy - timedelta(days=dias)).isoformat(),
+              "dateTo": hoy.isoformat()}
+    out, avisos = [], []
+    async with httpx.AsyncClient(timeout=30) as c:
+        for cod, nombre in COMPS_BASE.items():
+            try:
+                r = await c.get(f"{FD_URL}/competitions/{cod}/matches", params=params,
+                                headers={"X-Auth-Token": token})
+            except Exception as e:
+                avisos.append(f"{nombre}: {e}")
+                continue
+            if r.status_code != 200:
+                avisos.append(f"{nombre}: HTTP {r.status_code} (no disponible en el plan gratuito)"
+                              if r.status_code in (400, 403) else f"{nombre}: HTTP {r.status_code}")
+            else:
+                for m in r.json().get("matches", []):
+                    ft = m.get("score", {}).get("fullTime", {})
+                    if ft.get("home") is None or ft.get("away") is None:
+                        continue
+                    try:
+                        f = datetime.fromisoformat(m["utcDate"].replace("Z", "+00:00")).replace(tzinfo=None)
+                    except Exception:
+                        continue
+                    out.append({"liga": nombre, "L": m["homeTeam"]["name"], "V": m["awayTeam"]["name"],
+                                "fecha": f, "gl": ft["home"], "gv": ft["away"]})
+            await asyncio.sleep(7)   # límite de 10 peticiones por minuto
+    return out, avisos
+
+
+def filas_base_desde_informe(analisis, ahora):
+    """Convierte el análisis del informe en filas de registro (solo competiciones del motor básico
+    y solo partidos que aún no empezaron). Función pura: se prueba sin base de datos."""
+    nombres = set(COMPS_BASE.values())
+    filas = []
+    for a in analisis:
+        if a.get("liga") not in nombres or not a.get("equipos"):
+            continue
+        fecha = datetime.fromisoformat(a["fecha"])
+        if fecha.tzinfo is None:
+            fecha = fecha.replace(tzinfo=timezone.utc)
+        if fecha <= ahora:
+            continue
+        L, V = a["equipos"]["local"], a["equipos"]["visitante"]
+        g = a.get("goles")
+        filas.append(dict(
+            clave=f'{a["liga"]}|{fecha.date()}|{L}|{V}', version_modelo=VERSION_BASE, liga=a["liga"],
+            fecha_partido=fecha, local=L, visita=V,
+            p_local=a["1x2"]["local"] / 100, p_empate=a["1x2"]["empate"] / 100,
+            p_visita=a["1x2"]["visitante"] / 100,
+            p_mas15=(g["opciones"]["Más de 1.5 goles"] / 100) if g else None,
+            p_mas25=(g["opciones"]["Más de 2.5 goles"] / 100) if g else None,
+            pick_dc=a["apuesta_segura"], prob_dc=a["probabilidad"],
+            pick_goles=g["apuesta_segura"] if g else None, prob_goles=g["probabilidad"] if g else None,
+            cuota_local=None, cuota_empate=None, cuota_visita=None, cuota_fuente=None, resuelto=False))
+    return filas
+
+
+def _registrar_basico(resultados):
+    """Guarda los picks nuevos del motor básico (una sola vez, antes del partido) y resuelve pendientes.
+    Devuelve un diagnóstico con lo que vio en cada paso (para saber por qué hay o no hay picks)."""
+    from routers.informe import analizar_partidos
+    db = SessionLocal()
+    nuevos = ya = 0
+    try:
+        analisis = analizar_partidos(db, 7)
+        filas = filas_base_desde_informe(analisis, datetime.now(timezone.utc))
+        for f in filas:
+            if db.query(RegistroPick).filter(RegistroPick.clave == f["clave"]).first():
+                ya += 1
+                continue
+            db.add(RegistroPick(**f))
+            nuevos += 1
+        db.commit()
+        resueltos = _resolver(db, resultados)
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+    por_comp = defaultdict(int)
+    for a in analisis:
+        por_comp[a.get("liga") or "?"] += 1
+    por_res = defaultdict(int)
+    for r in resultados:
+        por_res[r["liga"]] += 1
+    return {
+        "partidos_en_bd_proximos_7_dias": len(analisis),
+        "por_competicion_en_bd": dict(por_comp),
+        "buscados_del_motor_basico": sorted(COMPS_BASE.values()),
+        "del_motor_basico_aun_sin_empezar": len(filas),
+        "ya_estaban_registrados": ya,
+        "picks_nuevos_registrados": nuevos,
+        "picks_resueltos_ahora": resueltos,
+        "resultados_descargados_por_competicion": dict(por_res),
+        "ejecutado": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+async def refrescar():
+    async with _LOCK:
+        CACHE["estado"] = "actualizando"
+        avisos_base, reg_base = [], {}
+        try:   # motor básico: independiente de MatchHistory (si uno falla, el otro sigue)
+            res_base, av = await _resultados_base()
+            avisos_base += av
+            reg_base = await asyncio.to_thread(_registrar_basico, res_base)
+        except Exception as e:
+            avisos_base.append(f"Registro motor básico: {e}")
+        CACHE["registro_basico"] = reg_base
+        try:
+            partidos, fixtures, avisos = await _descargar()
+            avisos = avisos + avisos_base
+            if not partidos:
+                raise RuntimeError("No se descargó historial. " + "; ".join(avisos[:3]))
+            estado = await asyncio.to_thread(construir_estado, partidos)
+            items, preds = [], []
+            for i, fx in enumerate(sorted(fixtures, key=lambda f: f["fecha_utc"])):
+                pr = predecir_partido(estado, fx["liga"], fx["L"], fx["V"])
+                if not pr:
+                    continue
+                item = armar_item(fx, pr, i)
+                items.append(item)
+                preds.append((fx, pr, item))
+            reg = {}
+            try:
+                n, r = await asyncio.to_thread(_guardar_y_resolver, preds, partidos)
+                reg = {"picks_nuevos_registrados": n, "picks_resueltos_ahora": r}
+            except Exception as e:
+                avisos.append(f"Registro: {e}")
+            CACHE.update(estado="listo", actualizado=datetime.now(timezone.utc).isoformat(),
+                         items=items, error=None, avisos=avisos, partidos_historicos=len(partidos),
+                         partidos_proximos_leidos=len(fixtures), registro=reg)
+        except Exception as e:
+            CACHE.update(estado="error", error=str(e), avisos=avisos_base)
+
+
+async def bucle_actualizacion():
+    """Se lanza al arrancar el servidor: actualiza datos cada 6 horas."""
+    await asyncio.sleep(45)
+    while True:
+        try:
+            await refrescar()
+        except Exception:
+            pass
+        await asyncio.sleep(6 * 3600)
+
+
+# ─── Endpoints ───────────────────────────────────────────────
+@router.get("/jornada")
+async def jornada(background: BackgroundTasks, dias: int = Query(7, ge=1, le=14)):
+    if not CACHE["items"] and CACHE["estado"] not in ("actualizando",):
+        background.add_task(refrescar)
+        return {"estado": "iniciando", "items": [], "mensaje": "Preparando datos; vuelve a consultar en ~1 minuto."}
+    limite = datetime.now(timezone.utc) + timedelta(days=dias)
+    ahora = datetime.now(timezone.utc) - timedelta(hours=2)
+    items = [i for i in CACHE["items"] if ahora <= datetime.fromisoformat(i["fecha"]) <= limite]
+    return {"estado": CACHE["estado"], "actualizado": CACHE["actualizado"], "version": VERSION,
+            "ligas": LIGAS_MH, "ligas_en_prueba": sorted(LIGAS_EN_PRUEBA), "items": items,
+            "avisos": CACHE["avisos"], "error": CACHE["error"],
+            "diagnostico_motor_basico": CACHE.get("registro_basico", {}),
+            "aviso": ("Athena entrega probabilidades calibradas, no una ventaja sobre el mercado: en el backtest "
+                      "las cuotas de cierre fueron más precisas. Úsalo para filtrar, no como señal de apuesta.")}
+
+
+@router.post("/actualizar")
+async def actualizar(background: BackgroundTasks):
+    if CACHE["estado"] == "actualizando":
+        return {"mensaje": "Ya hay una actualización en curso"}
+    background.add_task(refrescar)
+    return {"mensaje": "Actualización iniciada. Consulta GET /api/v1/produccion/jornada en ~1 minuto."}
+
+
+def _fila(r):
+    return {c: getattr(r, c) for c in (
+        "clave", "liga", "fecha_partido", "local", "visita", "p_local", "p_empate", "p_visita",
+        "version_modelo", "pick_dc", "prob_dc", "pick_goles", "prob_goles", "cuota_local", "cuota_empate", "cuota_visita",
+        "resuelto", "goles_local", "goles_visita")}
+
+
+@router.get("/registro/resumen")
+def registro_resumen(db: Session = Depends(get_db)):
+    filas, filas_base, filas_prueba = [], [], []
+    for r in db.query(RegistroPick).all():
+        d = _fila(r)
+        if d["fecha_partido"] and d["fecha_partido"].tzinfo is None:
+            d["fecha_partido"] = d["fecha_partido"].replace(tzinfo=timezone.utc)
+        destino = (filas_base if r.version_modelo == VERSION_BASE
+                   else filas_prueba if r.version_modelo == VERSION_PRUEBA else filas)
+        destino.append(d)
+    out = resumen_registro(filas)
+    out["version_modelo"] = VERSION
+    base = resumen_registro(filas_base)
+    base["version_modelo"] = VERSION_BASE
+    base["etiqueta"] = "sin validar"
+    base["competiciones"] = sorted({f["liga"] for f in filas_base})
+    out["motor_basico"] = base
+    out["motor_basico"]["ultimo_ciclo"] = CACHE.get("registro_basico", {})
+    prueba = resumen_registro(filas_prueba)
+    prueba["version_modelo"] = VERSION_PRUEBA
+    prueba["etiqueta"] = "liga en prueba (sin validar)"
+    prueba["competiciones"] = sorted({f["liga"] for f in filas_prueba})
+    out["ligas_en_prueba"] = prueba
+    return out
+
+
+@router.get("/registro/picks")
+def registro_picks(limit: int = Query(50, ge=1, le=500), db: Session = Depends(get_db)):
+    rows = db.query(RegistroPick).order_by(RegistroPick.fecha_partido.desc()).limit(limit).all()
+    return [{**_fila(r), "fecha_partido": r.fecha_partido.isoformat() if r.fecha_partido else None} for r in rows]
+
+
+@router.post("/registro/resolver")
+async def registro_resolver():
+    partidos, _, avisos = await _descargar()
+
+    def _run():
+        db = SessionLocal()
+        try:
+            return _resolver(db, partidos)
+        finally:
+            db.close()
+    n = await asyncio.to_thread(_run)
+    return {"resueltos": n, "avisos": avisos}
