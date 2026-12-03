@@ -38,24 +38,31 @@ from sqlalchemy.orm import Session
 from database.connection import SessionLocal, get_db
 from database.registro import RegistroPick
 from routers.validacion2 import (
-    DIVS, URL, parsear, _stats, lambdas, predecir, estirar, aplicar_platt,
+    DIVS, DIVS_NUEVAS, URL, parsear, _stats, lambdas, predecir, estirar, aplicar_platt,
     sin_margen, _fuerza, _primera, OPEN_1X2, OPEN_OU, _fecha, _temporadas,
+    PROD_CFG_1X2, PROD_GAMMA, PROD_CFG_GOLES, PROD_PLATT15, PROD_PLATT25,
 )
 
 router = APIRouter()
 
 VERSION = "MH-1.0"
 FIXTURES_URL = "https://www.football-data.co.uk/fixtures.csv"
-CFG_1X2 = (30, 12, 0.3, 0.3, 0, -0.1)       # ventana, vida media, peso córners, peso tiros, k, rho
-GAMMA = 1.05
-CFG_GOLES = (30, 0, 0.3, 0.3, 10, 0.0)
-PLATT15 = (0.143, 0.9)
-PLATT25 = (0.029, 0.8)
+CFG_1X2 = PROD_CFG_1X2       # ventana, vida media, peso córners, peso tiros, k, rho (definidas en validacion2)
+GAMMA = PROD_GAMMA
+CFG_GOLES = PROD_CFG_GOLES
+PLATT15 = PROD_PLATT15
+PLATT25 = PROD_PLATT25
 WMAX = 30
 MIN_PREVIOS = 5
 MIN_LIGA = 100
 TEMPORADAS_DESCARGA = 3
-LIGAS_MH = sorted(set(DIVS.values()))
+# Ligas validadas (10 europeas) y ligas nuevas EN PRUEBA: usan el mismo modelo, pero se miden aparte con
+# POST /api/v1/validacion2/ejecutar_nuevas. Para promoverlas a validadas, moverlas de DIVS_NUEVAS a DIVS
+# en validacion2.py solo si esa prueba da el veredicto "APTA".
+DIVS_TODAS = {**DIVS, **DIVS_NUEVAS}
+LIGAS_EN_PRUEBA = set(DIVS_NUEVAS.values())
+VERSION_PRUEBA = "MH-1.0N"
+LIGAS_MH = sorted(set(DIVS_TODAS.values()))
 
 # Competiciones que siguen con el motor BÁSICO (solo goles, "sin validar" en el informe).
 # Los nombres coinciden con los que guarda la BD (data_fetcher.LIGAS_MAP).
@@ -88,7 +95,7 @@ def parsear_fixtures(texto):
     out = []
     for row in csv.DictReader(io.StringIO(texto.lstrip("﻿"))):
         div = (row.get("Div") or "").strip()
-        if div not in DIVS:
+        if div not in DIVS_TODAS:
             continue
         d = _fecha(row.get("Date", "") or "")
         L, V = (row.get("HomeTeam") or "").strip(), (row.get("AwayTeam") or "").strip()
@@ -100,7 +107,7 @@ def parsear_fixtures(texto):
             hh, mm = 12, 0
         ab, fuente = _primera(row, OPEN_1X2)
         ou, _ = _primera(row, OPEN_OU)
-        out.append({"liga": DIVS[div], "L": L, "V": V, "fecha_local": d,
+        out.append({"liga": DIVS_TODAS[div], "L": L, "V": V, "fecha_local": d,
                     "fecha_utc": uk_a_utc(d.replace(hour=hh, minute=mm)),
                     "odds": ab, "fuente_cuotas": fuente, "odds_ou": ou})
     return out
@@ -228,6 +235,9 @@ def armar_item(fx, pr, n):
     if dif and max(abs(x) for x in dif) >= 8:
         riesgos.append("Athena difiere del mercado en 8 puntos o más (el mercado suele estar mejor informado: lesiones, alineaciones)")
 
+    en_prueba = fx["liga"] in LIGAS_EN_PRUEBA
+    if en_prueba:
+        riesgos.append("Liga nueva en prueba: el modelo aún no se ha medido aquí")
     prob_dc_pct = round(min(prob_dc * 100, 99.0), 1)
     return {
         "partido_id": f"mh-{n}",
@@ -242,7 +252,9 @@ def armar_item(fx, pr, n):
         "apuesta_segura": dc, "probabilidad": prob_dc_pct,
         "nivel": _nivel(prob_dc_pct, riesgos), "riesgos": riesgos,
         "confianza_modelo": round(max(p1, px, p2) * 100, 1),
-        "fuente": "MatchHistory", "modelo": VERSION, "mercado": mercado,
+        "fuente": "MatchHistory", "modelo": VERSION_PRUEBA if en_prueba else VERSION, "mercado": mercado,
+        "validado": not en_prueba,
+        "etiqueta": "liga en prueba (sin validar)" if en_prueba else "validado",
     }
 
 
@@ -355,7 +367,7 @@ async def _descargar():
     async with httpx.AsyncClient(timeout=40, follow_redirects=True,
                                  headers={"User-Agent": "Mozilla/5.0 Athena"}) as client:
         tareas = [(div, t, _bajar(client, sem, URL.format(temp=t, div=div)))
-                  for div in DIVS for t in _temporadas(TEMPORADAS_DESCARGA)]
+                  for div in DIVS_TODAS for t in _temporadas(TEMPORADAS_DESCARGA)]
         tareas.append((None, None, _bajar(client, sem, FIXTURES_URL)))
         resultados = await asyncio.gather(*[t[2] for t in tareas])
     for (div, t, _), (txt, err) in zip(tareas, resultados):
@@ -365,7 +377,7 @@ async def _descargar():
         if div is None:
             fixtures = parsear_fixtures(txt)
         else:
-            partidos += parsear(txt, DIVS[div])
+            partidos += parsear(txt, DIVS_TODAS[div])
     return partidos, fixtures, avisos
 
 
@@ -383,7 +395,7 @@ def _guardar_y_resolver(preds, partidos):
                 continue
             o = fx["odds"] or [None, None, None]
             db.add(RegistroPick(
-                clave=clave, version_modelo=VERSION, liga=fx["liga"], fecha_partido=fx["fecha_utc"],
+                clave=clave, version_modelo=item["modelo"], liga=fx["liga"], fecha_partido=fx["fecha_utc"],
                 local=fx["L"], visita=fx["V"],
                 p_local=pr["p"][0], p_empate=pr["p"][1], p_visita=pr["p"][2],
                 p_mas15=pr["o15"], p_mas25=pr["o25"],
@@ -486,13 +498,17 @@ def filas_base_desde_informe(analisis, ahora):
 
 
 def _registrar_basico(resultados):
-    """Guarda los picks nuevos del motor básico (una sola vez, antes del partido) y resuelve pendientes."""
+    """Guarda los picks nuevos del motor básico (una sola vez, antes del partido) y resuelve pendientes.
+    Devuelve un diagnóstico con lo que vio en cada paso (para saber por qué hay o no hay picks)."""
     from routers.informe import analizar_partidos
     db = SessionLocal()
-    nuevos = 0
+    nuevos = ya = 0
     try:
-        for f in filas_base_desde_informe(analizar_partidos(db, 7), datetime.now(timezone.utc)):
+        analisis = analizar_partidos(db, 7)
+        filas = filas_base_desde_informe(analisis, datetime.now(timezone.utc))
+        for f in filas:
             if db.query(RegistroPick).filter(RegistroPick.clave == f["clave"]).first():
+                ya += 1
                 continue
             db.add(RegistroPick(**f))
             nuevos += 1
@@ -503,7 +519,23 @@ def _registrar_basico(resultados):
         raise
     finally:
         db.close()
-    return nuevos, resueltos
+    por_comp = defaultdict(int)
+    for a in analisis:
+        por_comp[a.get("liga") or "?"] += 1
+    por_res = defaultdict(int)
+    for r in resultados:
+        por_res[r["liga"]] += 1
+    return {
+        "partidos_en_bd_proximos_7_dias": len(analisis),
+        "por_competicion_en_bd": dict(por_comp),
+        "buscados_del_motor_basico": sorted(COMPS_BASE.values()),
+        "del_motor_basico_aun_sin_empezar": len(filas),
+        "ya_estaban_registrados": ya,
+        "picks_nuevos_registrados": nuevos,
+        "picks_resueltos_ahora": resueltos,
+        "resultados_descargados_por_competicion": dict(por_res),
+        "ejecutado": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 async def refrescar():
@@ -513,8 +545,7 @@ async def refrescar():
         try:   # motor básico: independiente de MatchHistory (si uno falla, el otro sigue)
             res_base, av = await _resultados_base()
             avisos_base += av
-            nb, rb = await asyncio.to_thread(_registrar_basico, res_base)
-            reg_base = {"picks_nuevos_registrados": nb, "picks_resueltos_ahora": rb}
+            reg_base = await asyncio.to_thread(_registrar_basico, res_base)
         except Exception as e:
             avisos_base.append(f"Registro motor básico: {e}")
         CACHE["registro_basico"] = reg_base
@@ -566,7 +597,9 @@ async def jornada(background: BackgroundTasks, dias: int = Query(7, ge=1, le=14)
     ahora = datetime.now(timezone.utc) - timedelta(hours=2)
     items = [i for i in CACHE["items"] if ahora <= datetime.fromisoformat(i["fecha"]) <= limite]
     return {"estado": CACHE["estado"], "actualizado": CACHE["actualizado"], "version": VERSION,
-            "ligas": LIGAS_MH, "items": items, "avisos": CACHE["avisos"], "error": CACHE["error"],
+            "ligas": LIGAS_MH, "ligas_en_prueba": sorted(LIGAS_EN_PRUEBA), "items": items,
+            "avisos": CACHE["avisos"], "error": CACHE["error"],
+            "diagnostico_motor_basico": CACHE.get("registro_basico", {}),
             "aviso": ("Athena entrega probabilidades calibradas, no una ventaja sobre el mercado: en el backtest "
                       "las cuotas de cierre fueron más precisas. Úsalo para filtrar, no como señal de apuesta.")}
 
@@ -588,12 +621,14 @@ def _fila(r):
 
 @router.get("/registro/resumen")
 def registro_resumen(db: Session = Depends(get_db)):
-    filas, filas_base = [], []
+    filas, filas_base, filas_prueba = [], [], []
     for r in db.query(RegistroPick).all():
         d = _fila(r)
         if d["fecha_partido"] and d["fecha_partido"].tzinfo is None:
             d["fecha_partido"] = d["fecha_partido"].replace(tzinfo=timezone.utc)
-        (filas_base if r.version_modelo == VERSION_BASE else filas).append(d)
+        destino = (filas_base if r.version_modelo == VERSION_BASE
+                   else filas_prueba if r.version_modelo == VERSION_PRUEBA else filas)
+        destino.append(d)
     out = resumen_registro(filas)
     out["version_modelo"] = VERSION
     base = resumen_registro(filas_base)
@@ -601,6 +636,12 @@ def registro_resumen(db: Session = Depends(get_db)):
     base["etiqueta"] = "sin validar"
     base["competiciones"] = sorted({f["liga"] for f in filas_base})
     out["motor_basico"] = base
+    out["motor_basico"]["ultimo_ciclo"] = CACHE.get("registro_basico", {})
+    prueba = resumen_registro(filas_prueba)
+    prueba["version_modelo"] = VERSION_PRUEBA
+    prueba["etiqueta"] = "liga en prueba (sin validar)"
+    prueba["competiciones"] = sorted({f["liga"] for f in filas_prueba})
+    out["ligas_en_prueba"] = prueba
     return out
 
 
